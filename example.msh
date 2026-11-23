@@ -4,6 +4,6 @@ fn main() void {
     /**/
     let sugar = 1;
     let j = sugar + 2;
-    if j == 3:
-        ret;
+
+    if j == 3: {}
 }

@@ -1,0 +1,23 @@
+type :___.slice = align 8 { l, l }
+function $main() {
+@entry
+	# let sugar = 1;
+	%sugar =w copy 1
+	# let j = sugar + 2;
+	%___.t0 =w copy %sugar
+	%___.t1 =w copy 2
+	%___.t2 =w add %___.t0, %___.t1
+	%j =w copy %___.t2
+	# if j == 3: {}
+	%___.t4 =w copy %j
+	%___.t5 =w copy %j
+	%___.t6 =w ceqw %___.t4, %___.t5
+	%___.t3 =w copy %___.t6
+	jnz %___.t3, @b7, @b8
+	ret
+@b7
+	ret
+@b8
+	# {}
+	ret
+}

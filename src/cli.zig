@@ -31,6 +31,7 @@ const Usage = std.fmt.comptimePrint(
     \\  -ta,       --typedast    Print the typechecked AST instead of compiling
     \\ --emit-qbe, -qbe <file>   Write QBE IL to <file>.ssa
     \\  -o,        --out <file>  Write output to <file>
+    \\  -ks,       --keep-source Write the source spans corresponding to the QBE IL commands
     \\
 , .{opts.version});
 

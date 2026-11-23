@@ -3,6 +3,10 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const ArrayList = std.ArrayList;
 const ProgNode = std.Progress.Node;
+const Io = std.Io;
+const Writer = Io.Writer;
+
+const BuildFlags = @import("Compilation.zig").BuildFlags;
 
 const qbe = @import("qbe");
 const Fn = qbe.Function;
@@ -30,8 +34,10 @@ const Type = typet.Type;
 
 pub const Codegen = @This();
 
-allocator: std.mem.Allocator,
-writer: *std.Io.Writer,
+const Err = (Writer.Error || Allocator.Error || error{ InvalidCharacter, Overflow });
+
+allocator: Allocator,
+writer: *Writer,
 mod: Module,
 pub_link: Linkage,
 priv_link: Linkage,
@@ -40,6 +46,7 @@ file: FileHandle,
 globals: ArrayList([]const u8),
 
 prev: *ProgNode,
+flags: BuildFlags,
 
 /// Shorthand for `self.file_table.asts[self.file]`
 ast: *const Ast,
@@ -51,10 +58,11 @@ temp_counter: usize = 0,
 
 pub fn init(
     allocator: Allocator,
-    writer: *std.Io.Writer,
+    writer: *Writer,
     root: *ProgNode,
     file_table: *FileTable,
     file: FileHandle,
+    flags: BuildFlags,
 ) !Codegen {
     return Codegen{
         .allocator = allocator,
@@ -66,6 +74,7 @@ pub fn init(
         .file = file,
         .globals = ArrayList([]const u8).initCapacity(allocator, 25) catch ArrayList([]const u8).empty,
         .prev = root,
+        .flags = flags,
         .ast = &file_table.files.items(.ast)[file].?,
     };
 }
@@ -82,7 +91,7 @@ pub fn run(self: *Codegen) !void {
     format_node.end();
 }
 
-pub fn emitPre(self: *Codegen) !void {
+fn emitPre(self: *Codegen) !void {
     self.slice_def = try .init(
         self.allocator,
         &self.mod,
@@ -94,7 +103,7 @@ pub fn emitPre(self: *Codegen) !void {
     );
 }
 
-pub fn emitTopLevel(self: *Codegen, node: *Node, public: bool) !void {
+fn emitTopLevel(self: *Codegen, node: *Node, public: bool) !void {
     switch (node.tag) {
         .fn_stmt => try self.emitFn(node, public),
         .pub_stmt => try self.emitTopLevel(node.data.pub_stmt.stmt, true), // TODO: why is there a seg fault?
@@ -105,7 +114,12 @@ pub fn emitTopLevel(self: *Codegen, node: *Node, public: bool) !void {
     }
 }
 
-pub fn emitFn(self: *Codegen, node: *Node, public: bool) !void {
+fn mangleFnName(self: *Codegen, original: []const u8) ![]const u8 {
+    const mangled = try self.allocator.print("___.f{}.{s}", .{ self.file, original });
+    return mangled;
+}
+
+fn emitFn(self: *Codegen, node: *Node, public: bool) !void {
     const fun = node.data.fn_stmt;
 
     var args = try ArrayList(Arg).initCapacity(
@@ -137,30 +151,43 @@ pub fn emitFn(self: *Codegen, node: *Node, public: bool) !void {
 
     var start_block = try qbe_fn.addBlock("entry");
     for (fun.body) |stmt| {
-        try self.emitStmt(stmt, qbe_fn);
+        try self.emitStmt(stmt, start_block, qbe_fn);
     }
     if (qbe_type == null)
         try start_block.addInstr(.{ .ret = null });
 }
 
-pub fn emitStmt(self: *Codegen, node: *Node, fun: *Fn) !void {
+fn emitStmt(self: *Codegen, node: *Node, block: *Block, fun: *Fn) Err!void {
+    if (self.flags.@"keep-source") {
+        const source = self.file_table.getSource(self.file);
+        const src = source[node.start..node.end];
+
+        const end =
+            if (mem.findScalar(u8, src, '\n')) |n|
+                n
+            else
+                src.len;
+
+        try (try fun.lastBlock()).addComment(src[0..end]);
+    }
     switch (node.tag) {
         .let_stmt,
         .let_mut_stmt,
-        => try self.emitLet(node, fun),
+        => try self.emitLet(node, block),
         .if_stmt,
-        => try self.emitIf(node, fun),
-        else => unreachable, // TODO
+        => try self.emitIf(node, block, fun),
+        .block,
+        => try self.emitBlock(node, block, fun),
+        else => std.debug.panic("TODO (statement): {s}", .{@tagName(node.tag)}),
     }
 }
 
-pub fn emitLet(self: *Codegen, node: *Node, fun: *Fn) !void {
+fn emitLet(self: *Codegen, node: *Node, block: *Block) !void {
     const let = &node.data.let_stmt;
     const name = self.file_table.tokenStr(
         self.ast.tokens[let.name],
         self.file,
     );
-    const block = try fun.lastBlock();
 
     const v = Value{ .temporary = name };
     try block.assignInstr(
@@ -170,10 +197,9 @@ pub fn emitLet(self: *Codegen, node: *Node, fun: *Fn) !void {
     );
 }
 
-pub fn emitIf(self: *Codegen, node: *Node, fun: *Fn) !void {
+fn emitIf(self: *Codegen, node: *Node, block: *Block, fun: *Fn) !void {
     const @"if" = &node.data.if_stmt;
 
-    const block = try fun.lastBlock();
     const temp = try self.nextTemp();
 
     try block.assignInstr(
@@ -192,6 +218,22 @@ pub fn emitIf(self: *Codegen, node: *Node, fun: *Fn) !void {
             .zero = else_b.label,
         },
     });
+
+    try self.emitStmt(@"if".body, then_b, fun);
+    if (fun.return_ty == null) {
+        try then_b.addInstr(.{ .ret = null });
+        try else_b.addInstr(.{ .ret = null });
+    }
+
+    if (@"if".else_branch) |el| {
+        try self.emitStmt(el, else_b, fun);
+    }
+}
+
+fn emitBlock(self: *Codegen, node: *Node, block: *Block, fun: *Fn) !void {
+    for (node.data.block.body) |stmt| {
+        try self.emitStmt(stmt, block, fun);
+    }
 }
 
 pub fn nextTemp(self: *Codegen) !Value {
@@ -206,7 +248,7 @@ pub fn nextBlock(self: *Codegen, fun: *Fn) !*Block {
     return fun.addBlock(name);
 }
 
-pub fn qbeType(_: *Codegen, ty: Type.Handle) ?qbe.Type {
+fn qbeType(_: *Codegen, ty: Type.Handle) ?qbe.Type {
     return switch (ty) {
         .i8 => .signed_byte,
         .u8 => .unsigned_byte,
@@ -221,7 +263,7 @@ pub fn qbeType(_: *Codegen, ty: Type.Handle) ?qbe.Type {
     };
 }
 
-pub fn emitExpr(self: *Codegen, node: *Node, block: *Block) !Instr {
+fn emitExpr(self: *Codegen, node: *Node, block: *Block) !Instr {
     switch (node.tag) {
         .identifier => {
             const name = self.file_table.spanStr(
@@ -276,7 +318,36 @@ pub fn emitExpr(self: *Codegen, node: *Node, block: *Block) !Instr {
             });
             return Instr{ .copy = dst };
         },
-        else => unreachable, // TODO
+        .binary_op_eq => { // TODO: this is alot of repition...
+            const bop = &node.data.binary_op;
+
+            const lhs = try self.nextTemp();
+            const ty = self.qbeType(node.getTy()).?;
+
+            try block.assignInstr(
+                lhs,
+                ty,
+                try self.emitExpr(bop.left, block),
+            );
+            const rhs = try self.nextTemp();
+            try block.assignInstr(
+                rhs,
+                ty,
+                try self.emitExpr(bop.left, block),
+            );
+
+            const dst = try self.nextTemp();
+            try block.assignInstr(dst, ty, .{
+                .cmp = .{
+                    .cmp = .eq,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                    .ty = ty,
+                },
+            });
+            return Instr{ .copy = dst };
+        },
+        else => std.debug.panic("TODO (expression): {s}", .{@tagName(node.tag)}),
     }
     return .{ .copy = .{ .@"const" = 1 } };
 }

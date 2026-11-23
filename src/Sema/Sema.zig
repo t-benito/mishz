@@ -274,14 +274,14 @@ fn checkExpr(self: *Sema, node: *Node) Err!Type.Handle {
         .binary_op_div,
         .binary_op_mul,
         .binary_op_sub,
-        => return try self.checkBinaryOp(node),
+        => return try self.checkBinaryOp(node, false),
         .binary_op_eq,
         .binary_op_not_eq,
         .binary_op_lt,
         .binary_op_lt_eq,
         .binary_op_gt,
         .binary_op_gt_eq,
-        => return try self.checkComparison(node),
+        => return try self.checkBinaryOp(node, true),
         .integer => return makeNodeTy(node, .i32),
         .false,
         .true,
@@ -297,7 +297,7 @@ fn makeNodeTy(node: *Node, ty: Type.Handle) Type.Handle {
     return ty;
 }
 
-fn checkBinaryOp(self: *Sema, node: *Node) !Type.Handle {
+fn checkBinaryOp(self: *Sema, node: *Node, comparison: bool) !Type.Handle {
     const binary_op = &node.data.binary_op;
 
     const lhs_ty = try self.checkExpr(binary_op.left);
@@ -330,15 +330,7 @@ fn checkBinaryOp(self: *Sema, node: *Node) !Type.Handle {
         return error.SemaError;
     }
 
-    node.ty = lhs_ty;
-    return lhs_ty;
-}
-
-fn checkComparison(self: *Sema, node: *Node) !Type.Handle {
-    // TODO
-    _ = self;
-    node.ty = .bool;
-    return .bool;
+    return makeNodeTy(node, if (comparison) .bool else lhs_ty);
 }
 
 fn checkIdentifier(self: *Sema, node: *Node) !Type.Handle {

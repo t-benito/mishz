@@ -1,0 +1,7 @@
+type :___.slice = align 8 { l, l }
+function $hello() {
+@entry
+	# let i = 0;
+	%i =w copy 0
+	ret
+}

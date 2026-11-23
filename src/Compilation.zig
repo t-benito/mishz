@@ -19,12 +19,13 @@ const astprint = @import("astprint.zig");
 const cli = @import("cli.zig");
 const fail = cli.fail;
 
-const BuildFlags = struct {
+pub const BuildFlags = struct {
     tokens: bool = false,
     ast: bool = false,
     typedast: bool = false,
     @"emit-qbe": ?[]const u8 = null,
     out: ?[]const u8 = null,
+    @"keep-source": bool = false,
 
     pub fn parse(writer: *Writer, args: []const [:0]const u8) !BuildFlags {
         var result = BuildFlags{};
@@ -33,24 +34,26 @@ const BuildFlags = struct {
         while (i < args.len) {
             const arg = args[i];
 
-            if (mem.eql(u8, "--tokens", arg) or std.mem.eql(u8, "-t", arg)) {
+            if (mem.eql(u8, "--tokens", arg) or mem.eql(u8, "-t", arg)) {
                 result.tokens = true;
-            } else if (mem.eql(u8, "--ast", arg) or std.mem.eql(u8, "-a", arg)) {
+            } else if (mem.eql(u8, "--ast", arg) or mem.eql(u8, "-a", arg)) {
                 result.ast = true;
-            } else if (mem.eql(u8, "--typedast", arg) or std.mem.eql(u8, "-ta", arg)) {
+            } else if (mem.eql(u8, "--typedast", arg) or mem.eql(u8, "-ta", arg)) {
                 result.typedast = true;
-            } else if (mem.eql(u8, "--out", arg) or std.mem.eql(u8, "-o", arg)) {
+            } else if (mem.eql(u8, "--out", arg) or mem.eql(u8, "-o", arg)) {
                 if (i == args.len - 1) {
                     fail("need a path after --out or -o", .{}, writer);
                 }
                 result.out = args[i + 1];
                 i += 1; // skip over path
-            } else if (mem.eql(u8, "--emit-qbe", arg) or std.mem.eql(u8, "-qbe", arg)) {
+            } else if (mem.eql(u8, "--emit-qbe", arg) or mem.eql(u8, "-qbe", arg)) {
                 if (i == args.len - 1) {
                     fail("need a path after --emit-qbe or -qbe", .{}, writer);
                 }
                 result.@"emit-qbe" = args[i + 1];
                 i += 1;
+            } else if (mem.eql(u8, "--keep-source", arg) or mem.eql(u8, "-ks", arg)) {
+                result.@"keep-source" = true;
             } else {
                 fail("unknown build flag '{s}'", .{arg}, writer);
             }
@@ -174,6 +177,8 @@ pub fn build(writer: *Writer, init: process.Init, args: []const [:0]const u8) !v
     }
 
     // codegen
+    var qbe_lock = Io.Mutex.init;
+
     var cwd_dir = Io.Dir.cwd();
     var target_dir = try cwd_dir.openDir(io, std.fs.path.dirname(total).?, .{});
 
@@ -198,6 +203,7 @@ pub fn build(writer: *Writer, init: process.Init, args: []const [:0]const u8) !v
             &target_dir,
             writer,
             io,
+            &qbe_lock,
             &file_table,
             @intCast(i),
             &root_progress,
@@ -216,6 +222,7 @@ fn codegenFileThread(
     dir: *Io.Dir,
     writer: *Io.Writer,
     io: Io,
+    lock: *Io.Mutex,
     file_table: *FileTable,
     file: FileTable.Handle,
     root_progress: *const std.Progress.Node,
@@ -231,6 +238,7 @@ fn codegenFileThread(
         dir,
         writer,
         io,
+        lock,
         file_table,
         file,
         root_progress,
@@ -251,6 +259,7 @@ fn codegenFile(
     dir: *Io.Dir,
     writer: *Io.Writer,
     io: Io,
+    lock: *Io.Mutex,
     file_table: *FileTable,
     file: FileTable.Handle,
     root_progress: *const std.Progress.Node,
@@ -272,6 +281,7 @@ fn codegenFile(
         &codegen_progress,
         file_table,
         file,
+        flags,
     );
     try gen.run();
     codegen_progress.end();
@@ -287,6 +297,9 @@ fn codegenFile(
         writer.print("couldnt delete temp IL: {s}\n", .{@errorName(err)}) catch {};
         writer.flush() catch {};
     };
+
+    lock.lockUncancelable(io);
+    defer lock.unlock(io);
 
     try compileSsa(path, out);
 }
