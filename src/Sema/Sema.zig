@@ -31,6 +31,7 @@ pub const SemaError = enum(u8) {
     UnknownIdentifier = 2,
     NotSupportedType = 3,
     ExpectedType = 4,
+    UnusedWarning = 5,
 };
 
 const Err = error{SemaError} || Allocator.Error || Writer.Error;
@@ -275,9 +276,36 @@ fn checkTop(self: *Sema, node: *Node) Err!void {
             for (node.data.fn_stmt.body) |stmt| {
                 try self.checkStmt(stmt);
             }
+            try self.onExitScope();
         },
         .import => {}, // should aready be handled in precheck?
         else => unreachable, // TODO
+    }
+}
+
+fn onExitScope(self: *Sema) !void {
+    var iter = self.scope.symbols.valueIterator();
+    while (iter.next()) |sym| {
+        if (sym.used or sym.kind != .variable)
+            continue;
+
+        const name = self.file_table.tokenHStr(sym.root, self.file);
+        const intentional = mem.startsWith(u8, name, "_");
+
+        if (intentional)
+            continue;
+
+        try self.logger.add(.{
+            .start = self.ast.tokens[sym.root].start,
+            .end = self.ast.tokens[sym.root].end,
+            .kind = .{ .SemaError = .UnusedWarning },
+            .severity = .warn,
+            .message = try self.allocator.print(
+                "local variable '{s}' is never used",
+                .{name},
+            ),
+            .help = "if this is intentional, prefix it with an underscore",
+        });
     }
 }
 
@@ -304,7 +332,7 @@ fn checkLet(self: *Sema, node: *Node) !void {
     const mut = node.tag == .let_mut_stmt;
 
     const ty = try self.checkExpr(let.val);
-    if (node.ty != null and ty != node.getTy()) {
+    if (let.ty != null and ty != try self.astTypeToHandle(let.ty.?)) {
         try self.logger.add(.{
             .start = node.start,
             .end = node.end,
@@ -319,16 +347,14 @@ fn checkLet(self: *Sema, node: *Node) !void {
         });
         return error.SemaError;
     }
-
-    if (node.ty == null)
-        node.ty = ty;
+    node.ty = ty;
 
     const name = self.file_table.tokenStr(self.ast.tokens[let.name], self.file);
     try self.define(name, .{
         .root = let.name,
         .file = self.file,
         .kind = .variable,
-        .ty = node.getTy(),
+        .ty = ty,
         .mut = mut,
     }, node);
 }
@@ -386,6 +412,7 @@ fn checkIf(self: *Sema, node: *Node) !void {
         .parent = &prev_scope,
     };
     try self.checkStmt(if_node.body);
+    try self.onExitScope();
     self.scope = prev_scope;
 
     if (if_node.else_branch) |else_b| {
@@ -475,7 +502,7 @@ fn checkIdentifier(self: *Sema, node: *Node) !Type.Handle {
         node.data.token,
         self.file,
     );
-    const sym = self.scope.lookup(name) orelse {
+    var sym = self.scope.lookupPtr(name) orelse {
         try self.logger.add(.{
             .start = node.start,
             .end = node.end,
@@ -493,6 +520,7 @@ fn checkIdentifier(self: *Sema, node: *Node) !Type.Handle {
     };
 
     node.ty = sym.ty;
+    sym.used = true;
     return sym.ty;
 }
 

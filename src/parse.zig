@@ -227,6 +227,7 @@ pub const Parser = struct {
             .kw_or,
             => "<keyword>",
             .eof => "<eof>",
+            .invalid => "<invalid character>",
             else => @tagName(kind),
         };
     }

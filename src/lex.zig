@@ -15,6 +15,7 @@ pub const Token = struct {
 
     pub const Kind = enum {
         eof,
+        invalid,
 
         dot,
         colon_colon,
@@ -360,13 +361,20 @@ pub const Lexer = struct {
 
             const bad = self.source[start];
             _ = self.advance();
-            const emsg = try allocator.print("unknown character '{c}'", .{bad});
+            const emsg = try allocator.print("invalid character '{c}'", .{bad});
 
             try self.logger.add(.{
                 .message = emsg,
                 .kind = .{ .LexError = LexError.UnknownCharacter },
+                .severity = .warn,
                 .start = start,
                 .end = self.current,
+            });
+
+            try tokens.append(allocator, .{
+                .start = start,
+                .end = self.current,
+                .kind = .invalid,
             });
         }
         try tokens.append(allocator, .{

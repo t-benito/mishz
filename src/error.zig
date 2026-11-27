@@ -25,11 +25,20 @@ pub const Error = struct {
     kind: ErrorType,
     start: usize,
     end: usize,
+    severity: Severity = .err,
     note: ?Note = null,
     help: ?[]const u8 = null,
 };
 
+pub const Severity = enum {
+    warn,
+    err,
+    /// do not make errors have this! this is only used inside render() for error notes!
+    note,
+};
+
 const RED = "\x1b[1;31m";
+const YELLOW = "\x1b[1;33m";
 const BLUE = "\x1b[1;34m";
 const CYAN = "\x1b[36m";
 const DIM = "\x1b[2m";
@@ -70,7 +79,11 @@ pub const ErrorLogger = struct {
         defer self.errors.deinit(allocator);
         if (self.errors.items.len == 0) return false;
 
+        var errored = false;
+
         for (self.errors.items, 0..) |err, idx| {
+            std.debug.assert(err.severity != .note); // you never know
+
             const source = self.file_table.getSource(self.file);
             const path = self.file_table.getPath(self.file);
             if (idx > 0)
@@ -80,10 +93,10 @@ pub const ErrorLogger = struct {
                 writer,
                 source,
                 path,
+                err.severity,
                 err.message,
                 err.start,
                 err.end,
-                false,
                 err.kind,
             ) catch {
                 try writer.print("{s}error{s}: {s} (could not render snippet)\n", .{ RED, RESET, err.message });
@@ -93,30 +106,33 @@ pub const ErrorLogger = struct {
                     writer,
                     source,
                     path,
+                    .note,
                     n.message,
                     n.start,
                     n.end,
-                    true,
                     null,
                 ) catch {};
             }
             if (err.help) |h| {
                 renderHelp(writer, h) catch {};
             }
+
+            if (err.severity == .err)
+                errored = true;
         }
-        try writer.writeAll("\n");
+        try writer.writeByte('\n');
         try writer.flush();
-        return true;
+        return errored;
     }
 
     fn render(
         writer: *std.Io.Writer,
         source: []const u8,
         path: []const u8,
+        severity: Severity,
         message: []const u8,
         start: usize,
         end: usize,
-        is_note: bool,
         err: ?ErrorType,
     ) !void {
         const s = @min(start, source.len);
@@ -135,31 +151,62 @@ pub const ErrorLogger = struct {
         }
         const col = s - line_start + 1;
 
-        if (is_note) {
-            try writer.print("\n{s}note{s}: {s}\n", .{ BLUE, RESET, message });
-        } else {
-            try writer.print(
-                "{s}{s}{s}:\n{s}error{s}{s}[",
-                .{
-                    DIM,
-                    path,
-                    RESET,
-                    // :\n
-                    RED,
-                    RESET,
-                    DIM,
-                },
-            );
-            std.debug.assert(err != null); // just in case
-            try writeErr(writer, err.?);
-            try writer.print(
-                "]{s}: {s}\n",
-                .{
-                    RESET,
-                    message,
-                },
-            );
+        var color: []const u8 = "\x1b[31m"; // red
+
+        switch (severity) {
+            .err => {
+                try writer.print(
+                    "{s}{s}{s}:\n{s}error{s}{s}[",
+                    .{
+                        DIM,
+                        path,
+                        RESET,
+                        // :\n
+                        RED,
+                        RESET,
+                        DIM,
+                    },
+                );
+                std.debug.assert(err != null); // just in case
+                try writeErr(writer, err.?);
+                try writer.print(
+                    "]{s}: {s}\n",
+                    .{
+                        RESET,
+                        message,
+                    },
+                );
+            },
+            .note => {
+                try writer.print("\n{s}note{s}: {s}\n", .{ BLUE, RESET, message });
+                color = BLUE;
+            },
+            .warn => {
+                try writer.print(
+                    "{s}{s}{s}:\n{s}warning{s}{s}[",
+                    .{
+                        DIM,
+                        path,
+                        RESET,
+                        // :\n
+                        YELLOW,
+                        RESET,
+                        DIM,
+                    },
+                );
+                std.debug.assert(err != null);
+                try writeErr(writer, err.?);
+                try writer.print(
+                    "]{s}: {s}\n",
+                    .{
+                        RESET,
+                        message,
+                    },
+                );
+                color = "\x1b[33m";
+            },
         }
+
         try writer.print("  {s}-->{s} {d}:{d}\n\n", .{ CYAN, RESET, line, col });
 
         var tmp = line;
@@ -178,7 +225,7 @@ pub const ErrorLogger = struct {
         try writer.print(" {s}|{s} ", .{ CYAN, RESET });
 
         const width = line_end - line_start;
-        try writer.print("{s}", .{if (is_note) BLUE else "\x1b[31m"});
+        try writer.print("{s}", .{color});
         if (width == 0) {
             try writer.writeAll("^");
         } else {

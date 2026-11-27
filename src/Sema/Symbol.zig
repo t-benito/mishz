@@ -35,6 +35,16 @@ pub const Scope = struct {
         return null;
     }
 
+    pub fn lookupPtr(self: *const Scope, target: []const u8) ?*Symbol {
+        var curr: ?*const Scope = self;
+        while (curr) |s| : (curr = s.parent) {
+            if (s.symbols.getPtr(target)) |sym| {
+                return sym;
+            }
+        }
+        return null;
+    }
+
     /// Panics if there is none since thats a compiler bug
     pub fn enclosingFn(self: *const Scope) *const Scope {
         var curr: ?*const Scope = self;
@@ -58,6 +68,7 @@ ty: Type.Handle,
 kind: Kind,
 data: Data = .empty,
 mut: bool = false,
+used: bool = false,
 is_pub: bool = false,
 root: Token.Handle,
 file: FileHandle,
