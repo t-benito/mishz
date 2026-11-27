@@ -203,20 +203,38 @@ pub fn build(writer: *Writer, init: process.Init, args: []const [:0]const u8) !v
         return;
     }
 
+    var semas = try std.ArrayList(Sema).initCapacity(arena, file_table.len);
+    var sema_progs = try std.ArrayList(std.Progress.Node).initCapacity(arena, file_table.len);
+
     for (0..file_table.len) |i| {
-        const f_ast = file_table.files.items(.ast)[i].?;
+        const f_ast: Ast = file_table.files.items(.ast)[i].?;
 
         const name = try arena.print("Semantic Analysis {}", .{i});
         var checker_progress = root_progress.start(name, f_ast.nodes.len);
-        var checker = Sema.init(
+        try sema_progs.append(arena, checker_progress);
+
+        try semas.append(arena, .init(
             arena,
             writer,
             &file_table,
             @intCast(i),
             &checker_progress,
-        );
-        checker.run() catch process.exit(1);
-        checker_progress.end();
+        ));
+    }
+
+    for (0..file_table.len) |i| {
+        file_table.files.items(.exports)[i] = .init(arena, @intCast(i));
+        const table = &file_table.files.items(.exports)[i].?;
+
+        const sema = &semas.items[i];
+        try sema.runInit();
+
+        sema.runPrecheck(table) catch process.exit(1);
+    }
+
+    for (0..file_table.len) |i| {
+        const sema = &semas.items[i];
+        sema.runCheck() catch process.exit(1);
     }
 
     if (flags.typedast) {
@@ -291,7 +309,10 @@ fn readSourceFile(io: Io, gpa: Allocator, abs_path: []const u8) []u8 {
         process.exit(1);
     };
 
-    file.readPositionalAll(io, source, 0);
+    _ = file.readPositionalAll(io, source, 0) catch |err| {
+        log.err("could not read file '{s}': {}", .{ abs_path, err });
+        process.exit(1);
+    };
 
     return source;
 }

@@ -34,7 +34,7 @@ pub const SemaError = enum(u8) {
     UnusedWarning = 5,
 };
 
-const Err = error{SemaError} || Allocator.Error || Writer.Error;
+const Err = error{ SemaError, AlreadyDefined } || Allocator.Error || Writer.Error;
 
 pub const Sema = @This();
 
@@ -94,7 +94,7 @@ fn definePrimitive(self: *Sema, name: []const u8, ty: Type.Handle) !void {
     }, self.allocator);
 }
 
-fn initRun(self: *Sema) !void {
+pub fn runInit(self: *Sema) !void {
     try self.definePrimitive("i8", .i8);
     try self.definePrimitive("i16", .i16);
     try self.definePrimitive("i32", .i32);
@@ -109,25 +109,23 @@ fn initRun(self: *Sema) !void {
     try self.definePrimitive("void", .void);
 }
 
-pub fn run(self: *Sema) !void {
-    try self.initRun();
-
+pub fn runPrecheck(self: *Sema, table: *ExportTable) !void {
     for (self.ast.nodes) |node| {
-        self.precheckTop(node, false) catch {};
+        self.precheckTop(node, table, false) catch {};
     }
-
     const logger_snapshot = self.logger;
     if (try self.logger.dump(self.allocator, self.writer)) {
-        return error.sema;
+        return error.SemaError;
     }
     self.logger = logger_snapshot;
+}
 
+pub fn runCheck(self: *Sema) !void {
     for (self.ast.nodes) |node| {
         self.checkTop(node) catch {};
     }
-
     if (try self.logger.dump(self.allocator, self.writer)) {
-        return error.sema;
+        return error.SemaError;
     }
 }
 
@@ -240,7 +238,7 @@ fn astTypeToHandle(self: *Sema, ast_type: *const Ast.Type) !Type.Handle {
     }
 }
 
-fn precheckTop(self: *Sema, node: *Node, is_pub: bool) Err!void {
+fn precheckTop(self: *Sema, node: *Node, table: *ExportTable, is_pub: bool) Err!void {
     switch (node.tag) {
         .fn_stmt => {
             node.ty = try self.astTypeToHandle(node.data.fn_stmt.return_type);
@@ -249,16 +247,36 @@ fn precheckTop(self: *Sema, node: *Node, is_pub: bool) Err!void {
                 node.data.fn_stmt.name,
                 self.file,
             );
-            try self.define(name, Symbol{
+
+            const sym = Symbol{
                 .kind = .function,
                 .root = node.data.fn_stmt.name,
                 .file = self.file,
                 .ty = node.getTy(),
                 .mut = false,
                 .is_pub = is_pub,
+            };
+
+            try self.define(name, sym, node);
+            try table.add(name, sym);
+        },
+        .import => {
+            const import = node.data.import_stmt;
+
+            const name = if (import.alias) |alias|
+                self.file_table.tokenHStr(alias, self.file)
+            else
+                std.fs.path.basename(self.file_table.tokenHStr(import.path, self.file));
+
+            try self.define(name, .{
+                .kind = .module,
+                .root = import.path,
+                .file = self.file,
+                .ty = .void,
+                .data = .{ .module = import.file.? },
             }, node);
         },
-        .pub_stmt => try self.precheckTop(node.data.pub_stmt.stmt, true),
+        .pub_stmt => try self.precheckTop(node.data.pub_stmt.stmt, table, true),
         else => unreachable, // TODO
     }
 }

@@ -83,7 +83,11 @@ pub fn printAst(file_table: *const FileTable, nodes: []const *Node, indent: usiz
                 try printAst(file_table, node.data.call.args, child_indent, writer);
             },
             .import => {
-                // TODO
+                try printIndent(child_indent, writer);
+                try writer.print("path index: {}, from lib: {s}\n", .{
+                    node.data.import_stmt.path,
+                    if (node.data.import_stmt.is_lib) "true" else "false",
+                });
             },
             .block, .import_collection => {
                 try printAst(file_table, node.data.block.body, child_indent, writer);

@@ -145,10 +145,7 @@ pub const ErrorLogger = struct {
         var line_end = s;
         while (line_end < source.len and source[line_end] != '\n') : (line_end += 1) {}
 
-        var line: usize = 1;
-        for (source[0..line_start]) |c| {
-            if (c == '\n') line += 1;
-        }
+        const line = std.mem.count(u8, source[0..line_start], "\n");
         const col = s - line_start + 1;
 
         var color: []const u8 = "\x1b[31m"; // red
