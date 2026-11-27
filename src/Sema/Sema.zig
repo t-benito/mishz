@@ -290,7 +290,7 @@ fn onExitScope(self: *Sema) !void {
             continue;
 
         const name = self.file_table.tokenHStr(sym.root, self.file);
-        const intentional = mem.startsWith(u8, name, "_");
+        const intentional = name.len > 0 and name[0] == '_';
 
         if (intentional)
             continue;
@@ -532,7 +532,7 @@ pub fn identifierDist(self: *Sema, a: []const u8, b: []const u8) !usize {
     const cells = (a.len + 1) * cols;
 
     // allocate only if size is greater than 64
-    var s_buf: [4096]usize = undefined;
+    var s_buf: [64]usize = undefined;
     const h_buf: ?[]usize = if (cells > s_buf.len)
         try self.allocator.alloc(usize, cells)
     else

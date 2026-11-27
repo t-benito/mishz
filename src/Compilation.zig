@@ -281,12 +281,18 @@ fn readSourceFile(io: Io, gpa: Allocator, abs_path: []const u8) []u8 {
     };
     defer file.close(io);
 
-    var buf: [1024]u8 = undefined;
-    var reader = file.reader(io, &buf);
-    const source = reader.interface.allocRemaining(gpa, .unlimited) catch |err| {
-        log.err("could not read file '{s}': {}", .{ abs_path, err });
+    const stat = file.stat(io) catch |err| {
+        log.err("could not read stat of file '{s}: {}", .{ abs_path, err });
         process.exit(1);
     };
+
+    const source = gpa.alloc(u8, stat.size) catch {
+        log.err("ran out of memory while reading file '{s}'", .{abs_path});
+        process.exit(1);
+    };
+
+    file.readPositionalAll(io, source, 0);
+
     return source;
 }
 
