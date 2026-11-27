@@ -64,47 +64,32 @@ pub const BuildFlags = struct {
     }
 };
 
+const Ast = @import("Ast.zig");
+
 pub fn build(writer: *Writer, init: process.Init, args: []const [:0]const u8) !void {
     if (args.len < 3) {
         fail("too few arguments", .{}, writer);
     }
-
-    const path = args[2];
-    const flags = try BuildFlags.parse(writer, if (args.len > 3) args[3..] else &.{});
-
     const io = init.io;
     const arena = init.arena.allocator();
 
-    if (!mem.eql(u8, fs.path.extension(path), ".msh")) {
-        log.err("file must have a .msh extension '{s}'", .{path});
-        process.exit(1);
-    }
+    const path = args[2];
+    const cwd = try process.currentPathAlloc(io, arena);
+    const abs_path = try fs.path.join(arena, &.{
+        cwd,
+        path,
+    });
 
-    const file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
-        log.err("failed opening file '{s}': {}", .{ path, err });
-        process.exit(1);
-    };
-    defer file.close(io);
+    const flags = try BuildFlags.parse(writer, if (args.len > 3) args[3..] else &.{});
 
-    var buf: [1024]u8 = undefined;
-    var reader = file.reader(io, &buf);
-    const source = reader.interface.allocRemaining(arena, .unlimited) catch |err| {
-        log.err("could not read file '{s}': {}", .{ path, err });
-        process.exit(1);
-    };
+    const source = readSourceFile(io, arena, abs_path);
 
     const progress_name = try arena.print("Compile {s}", .{std.fs.path.basename(path)});
-
     var root_progress = std.Progress.start(io, .{ .root_name = progress_name });
     defer root_progress.end();
 
     // file table
-    const cwd = try process.currentPathAlloc(io, arena);
-    const total = try fs.path.join(arena, &.{
-        cwd,
-        path,
-    });
-    var file_table = try FileTable.init(arena, total, source);
+    var file_table = try FileTable.init(arena, abs_path, source);
 
     var exe_buf: [fs.max_path_bytes]u8 = undefined;
     const exe_blen = try process.executableDirPath(io, &exe_buf);
@@ -142,6 +127,71 @@ pub fn build(writer: *Writer, init: process.Init, args: []const [:0]const u8) !v
     // set main ast
     file_table.files.items(.ast)[0] = ast;
 
+    // imports
+    // TODO: multithreading this should be easy.
+    var file_i: FileTable.Handle = 0;
+    const root_import_progress = if (file_table.len > 0)
+        root_progress.start("Imports", file_table.len)
+    else
+        null;
+
+    while (file_i < file_table.len) : (file_i += 1) {
+        const f_ast: Ast = file_table.files.items(.ast)[file_i] orelse continue;
+        const f_path: []const u8 = file_table.files.items(.path)[file_i];
+
+        for (f_ast.nodes) |node| {
+            if (node.tag != .import)
+                continue;
+
+            const import = node.data.import_stmt;
+            const i_path_str = file_table.tokenHStr(import.path, file_i);
+
+            const f_dir = std.fs.path.dirname(f_path) orelse ".";
+
+            const i_abs_path = if (import.is_lib)
+                try std.fs.path.join(arena, &.{
+                    lib_path,
+                    i_path_str,
+                })
+            else
+                try std.fs.path.join(arena, &.{
+                    f_dir,
+                    i_path_str,
+                });
+
+            const name = try arena.print("Import file '{s}'", .{i_abs_path});
+            var i_progress = root_import_progress.?.start(name, 2);
+            defer i_progress.end();
+
+            if (file_table.fromPath(i_abs_path)) |file| {
+                import.file = file;
+                continue;
+            }
+
+            const i_source = readSourceFile(io, arena, i_abs_path);
+            const i_handle = try file_table.addFile(.{
+                .path = i_abs_path,
+                .source = i_source,
+            });
+            import.file = i_handle;
+
+            var f_lexer = lex.Lexer.init(arena, i_handle, &file_table);
+            const f_tokens = try f_lexer.run(writer, i_progress);
+
+            var f_parser = parse.Parser.init(
+                arena,
+                writer,
+                io,
+                f_tokens,
+                &file_table,
+                i_handle,
+                lib_path,
+                &i_progress,
+            );
+            file_table.files.items(.ast)[i_handle] = f_parser.run() catch std.process.exit(1);
+        }
+    }
+
     if (flags.ast) {
         for (file_table.files.items(.ast), 0..) |tast, i| {
             if (tast == null)
@@ -153,17 +203,21 @@ pub fn build(writer: *Writer, init: process.Init, args: []const [:0]const u8) !v
         return;
     }
 
-    // sema
-    var checker_progress = root_progress.start("Semantic Analysis", ast.nodes.len);
-    var checker = Sema.init(
-        arena,
-        writer,
-        &file_table,
-        0,
-        &checker_progress,
-    );
-    checker.run() catch process.exit(1);
-    checker_progress.end();
+    for (0..file_table.len) |i| {
+        const f_ast = file_table.files.items(.ast)[i].?;
+
+        const name = try arena.print("Semantic Analysis {}", .{i});
+        var checker_progress = root_progress.start(name, f_ast.nodes.len);
+        var checker = Sema.init(
+            arena,
+            writer,
+            &file_table,
+            @intCast(i),
+            &checker_progress,
+        );
+        checker.run() catch process.exit(1);
+        checker_progress.end();
+    }
 
     if (flags.typedast) {
         for (file_table.files.items(.ast), 0..) |tast, i| {
@@ -180,7 +234,7 @@ pub fn build(writer: *Writer, init: process.Init, args: []const [:0]const u8) !v
     var qbe_lock = Io.Mutex.init;
 
     var cwd_dir = Io.Dir.cwd();
-    var target_dir = try cwd_dir.openDir(io, std.fs.path.dirname(total).?, .{});
+    var target_dir = try cwd_dir.openDir(io, std.fs.path.dirname(abs_path) orelse ".", .{});
 
     var group: Io.Group = .init;
     for (file_table.files.items(.ast), 0..) |maybeast, i| {
@@ -213,6 +267,27 @@ pub fn build(writer: *Writer, init: process.Init, args: []const [:0]const u8) !v
     try group.await(io);
 
     // todo: turn .s to .o and link
+}
+
+fn readSourceFile(io: Io, gpa: Allocator, abs_path: []const u8) []u8 {
+    if (!mem.eql(u8, fs.path.extension(abs_path), ".msh")) {
+        log.err("file must have a .msh extension '{s}'", .{abs_path});
+        process.exit(1);
+    }
+
+    const file = Io.Dir.cwd().openFile(io, abs_path, .{}) catch |err| {
+        log.err("failed opening file '{s}': {}", .{ abs_path, err });
+        process.exit(1);
+    };
+    defer file.close(io);
+
+    var buf: [1024]u8 = undefined;
+    var reader = file.reader(io, &buf);
+    const source = reader.interface.allocRemaining(gpa, .unlimited) catch |err| {
+        log.err("could not read file '{s}': {}", .{ abs_path, err });
+        process.exit(1);
+    };
+    return source;
 }
 
 fn codegenFileThread(

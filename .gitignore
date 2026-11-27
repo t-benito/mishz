@@ -7,3 +7,6 @@ _*
 README.md
 !example.msh
 *.out
+*.ssa
+*.s
+*.o

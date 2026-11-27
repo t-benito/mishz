@@ -16,6 +16,7 @@ const Error = err.Error;
 const Note = err.Note;
 const FileTable = @import("../FileTable.zig");
 const FileHandle = FileTable.Handle;
+const ExportTable = FileTable.ExportTable;
 const lex = @import("../lex.zig");
 const Token = lex.Token;
 const typet = @import("Type.zig");
@@ -29,6 +30,7 @@ pub const SemaError = enum(u8) {
     AlreadyDefined = 1,
     UnknownIdentifier = 2,
     NotSupportedType = 3,
+    ExpectedType = 4,
 };
 
 const Err = error{SemaError} || Allocator.Error || Writer.Error;
@@ -71,6 +73,7 @@ fn define(self: *Sema, name: []const u8, sym: Symbol, node: *const Node) !void {
                         .function => "function",
                         .module => "module",
                         .param, .variable => "variable",
+                        .type => "type",
                     },
                     name,
                 }),
@@ -81,10 +84,42 @@ fn define(self: *Sema, name: []const u8, sym: Symbol, node: *const Node) !void {
     };
 }
 
+fn definePrimitive(self: *Sema, name: []const u8, ty: Type.Handle) !void {
+    try self.scope.define(name, .{
+        .file = 0,
+        .root = 0,
+        .kind = .type,
+        .ty = ty,
+    }, self.allocator);
+}
+
+fn initRun(self: *Sema) !void {
+    try self.definePrimitive("i8", .i8);
+    try self.definePrimitive("i16", .i16);
+    try self.definePrimitive("i32", .i32);
+    try self.definePrimitive("i64", .i64);
+    try self.definePrimitive("u8", .u8);
+    try self.definePrimitive("u16", .u16);
+    try self.definePrimitive("u32", .u32);
+    try self.definePrimitive("u64", .u64);
+    try self.definePrimitive("f32", .f32);
+    try self.definePrimitive("f64", .f64);
+    try self.definePrimitive("bool", .bool);
+    try self.definePrimitive("void", .void);
+}
+
 pub fn run(self: *Sema) !void {
+    try self.initRun();
+
     for (self.ast.nodes) |node| {
-        self.precheckTop(node) catch {};
+        self.precheckTop(node, false) catch {};
     }
+
+    const logger_snapshot = self.logger;
+    if (try self.logger.dump(self.allocator, self.writer)) {
+        return error.sema;
+    }
+    self.logger = logger_snapshot;
 
     for (self.ast.nodes) |node| {
         self.checkTop(node) catch {};
@@ -95,9 +130,120 @@ pub fn run(self: *Sema) !void {
     }
 }
 
-fn precheckTop(self: *Sema, node: *Node) Err!void {
+fn astTypeToHandle(self: *Sema, ast_type: *const Ast.Type) !Type.Handle {
+    switch (ast_type.tag) {
+        .named => {
+            const named = &ast_type.data.named;
+            std.debug.assert(named.path.len > 0);
+
+            const root = named.path[0];
+            const name = self.file_table.tokenHStr(root, self.file);
+
+            var sym = self.scope.lookup(name) orelse {
+                try self.logger.add(.{
+                    .start = self.ast.tokens[root].start,
+                    .end = self.ast.tokens[root].end,
+                    .kind = .{ .SemaError = .UnknownIdentifier },
+                    .message = try self.allocator.print(
+                        "use of undeclared const '{s}'",
+                        .{name},
+                    ),
+                });
+                return error.SemaError;
+            };
+
+            for (named.path[1..]) |id| {
+                const this_name = self.file_table.tokenHStr(id, self.file);
+                const exports: *ExportTable = &self.file_table.files.items(.exports)[sym.data.module].?;
+
+                sym = exports.get(this_name) orelse {
+                    try self.logger.add(.{
+                        .start = self.ast.tokens[root].start,
+                        .end = self.ast.tokens[root].end,
+                        .kind = .{ .SemaError = .UnknownIdentifier },
+                        .message = try self.allocator.print(
+                            "module has no member called '{s}'",
+                            .{this_name},
+                        ),
+                    });
+                    return error.SemaError;
+                };
+
+                if (sym.kind != .module) {
+                    try self.logger.add(.{
+                        .start = self.ast.tokens[root].start,
+                        .end = self.ast.tokens[root].end,
+                        .kind = .{ .SemaError = .UnknownIdentifier },
+                        .message = try self.allocator.print(
+                            "cannot use '::' on '{s}'",
+                            .{name},
+                        ),
+                        .help = "try using '.'",
+                    });
+                    return error.SemaError;
+                }
+            }
+
+            if (sym.kind != .type) {
+                try self.logger.add(.{
+                    .start = self.ast.tokens[sym.root].start,
+                    .end = self.ast.tokens[sym.root].end,
+                    .kind = .{ .SemaError = .ExpectedType },
+                    .message = "expected a type",
+                });
+                return error.SemaError;
+            }
+
+            return sym.ty;
+        },
+        .ptr => {
+            const inner = try self.astTypeToHandle(ast_type.data.ptr.inner);
+            return try self.file_table.getOrAddType(.{
+                .ptr = .{
+                    .inner = inner,
+                },
+            });
+        },
+        .array => {
+            const inner = try self.astTypeToHandle(ast_type.data.array.inner);
+            return try self.file_table.getOrAddType(.{ .array = .{
+                .inner = inner,
+                .length = ast_type.data.array.length,
+            } });
+        },
+        .slice => {
+            const inner = try self.astTypeToHandle(ast_type.data.slice.inner);
+            return try self.file_table.getOrAddType(.{
+                .slice = .{
+                    .inner = inner,
+                },
+            });
+        },
+        .@"fn" => {
+            const fun = &ast_type.data.@"fn";
+
+            const returns = try self.astTypeToHandle(fun.return_type);
+            var params = try ArrayList(Type.Handle).initCapacity(self.allocator, fun.params.len);
+
+            for (fun.params) |param| {
+                try params.append(self.allocator, try self.astTypeToHandle(param));
+            }
+
+            return try self.file_table.getOrAddType(.{
+                .@"fn" = .{
+                    .return_type = returns,
+                    .params = try params.toOwnedSlice(self.allocator),
+                },
+            });
+        },
+    }
+}
+
+fn precheckTop(self: *Sema, node: *Node, is_pub: bool) Err!void {
     switch (node.tag) {
         .fn_stmt => {
+            node.ty = try self.astTypeToHandle(node.data.fn_stmt.return_type);
+
             const name = self.file_table.tokenHStr(
                 node.data.fn_stmt.name,
                 self.file,
@@ -105,25 +251,13 @@ fn precheckTop(self: *Sema, node: *Node) Err!void {
             try self.define(name, Symbol{
                 .kind = .function,
                 .root = node.data.fn_stmt.name,
+                .file = self.file,
                 .ty = node.getTy(),
-                .mut = false, // func never mut
-            }, node);
-        },
-        .import => {
-            const import = &node.data.import_stmt;
-            const ast: *Ast = &self.file_table.files.items(.ast)[import.file].?;
-            const name = self.file_table.tokenHStr(
-                import.alias,
-                self.file,
-            );
-            try self.define(name, Symbol{
-                .kind = .module,
-                .data = .{ .module = ast },
-                .root = import.alias,
-                .ty = .void, // ???
                 .mut = false,
+                .is_pub = is_pub,
             }, node);
         },
+        .pub_stmt => try self.precheckTop(node.data.pub_stmt.stmt, true),
         else => unreachable, // TODO
     }
 }
@@ -192,6 +326,7 @@ fn checkLet(self: *Sema, node: *Node) !void {
     const name = self.file_table.tokenStr(self.ast.tokens[let.name], self.file);
     try self.define(name, .{
         .root = let.name,
+        .file = self.file,
         .kind = .variable,
         .ty = node.getTy(),
         .mut = mut,

@@ -7,12 +7,15 @@ const ProgNode = std.Progress.Node;
 
 const Ast = @import("Ast.zig");
 const FnStmt = Ast.FnStmt;
+const ImportStmt = Ast.ImportStmt;
 const Node = Ast.Node;
 const Tag = Ast.Tag;
+const AstType = Ast.Type;
 const Sema = @import("Sema/Sema.zig");
 const err = @import("error.zig");
 const ErrorLogger = err.ErrorLogger;
 const Error = err.Error;
+const Note = err.Note;
 const ErrorType = err.ErrorType;
 const FileTable = @import("FileTable.zig");
 const FileHandle = FileTable.Handle;
@@ -51,7 +54,7 @@ pub const Parser = struct {
 
     logger: ErrorLogger,
     writer: *Io.Writer,
-    root_node: *const ProgNode,
+    prev: ProgNode,
 
     lib_dir: []const u8,
 
@@ -74,7 +77,7 @@ pub const Parser = struct {
             .logger = .init(allocator, file_table, file),
             .writer = writer,
             .lib_dir = lib_dir,
-            .root_node = progress,
+            .prev = progress.*,
         };
     }
 
@@ -91,10 +94,11 @@ pub const Parser = struct {
     }
 
     fn advance(self: *Parser) Token {
-        if (self.isAtEnd())
+        if (self.current >= self.tokens.len)
             return self.tokens[self.current - 1];
         const token = self.tokens[self.current];
-        self.current += 1;
+
+        self.current += @intFromBool(token.kind != .eof);
         return token;
     }
 
@@ -110,25 +114,23 @@ pub const Parser = struct {
                 describeKind(t.kind),
             },
         );
-        self.current -= 1;
         try self.logger.add(.{
             .message = fmt,
             .start = t.start,
             .end = t.end,
             .kind = .{ .ParseError = .UnexpectedToken },
         });
-        self.current += 1;
 
         return error.ParseError;
     }
 
-    /// Expect a token but with a custom message
+    /// Expect a token but with a custom message,
+    /// puts found '{}' at the end of the message automatically
     fn expectMsg(self: *Parser, kind: Token.Kind, msg: []const u8) !Token {
         const t = self.advance();
         if (t.kind == kind) {
             return t;
         }
-        self.current -= 1;
         const fmt = try self.allocator.print(
             "{s}, found '{s}'",
             .{
@@ -139,10 +141,42 @@ pub const Parser = struct {
         try self.logger.add(Error{
             .message = fmt,
             .start = t.start,
-            .end = t.start,
+            .end = t.end,
             .kind = .{ .ParseError = .UnexpectedToken },
         });
-        self.current += 1;
+
+        return error.ParseError;
+    }
+
+    const ExtraArg = struct {
+        msg: []const u8,
+        note: ?Note = null,
+        help: ?[]const u8 = null,
+    };
+
+    /// Expect a token but with a custom message and note or/and help
+    /// puts found '{}' at the end of the message automatically
+    pub fn expectExtra(self: *Parser, kind: Token.Kind, arg: ExtraArg) !Token {
+        const t = self.advance();
+        if (t.kind == kind) {
+            return t;
+        }
+
+        const fmt = try self.allocator.print(
+            "{s}, found '{s}'",
+            .{
+                arg.msg,
+                describeKind(t.kind),
+            },
+        );
+        try self.logger.add(Error{
+            .message = fmt,
+            .start = t.start,
+            .end = t.end,
+            .kind = .{ .ParseError = .UnexpectedToken },
+            .note = arg.note,
+            .help = arg.help,
+        });
 
         return error.ParseError;
     }
@@ -178,17 +212,6 @@ pub const Parser = struct {
             .close_bracket => "]",
             .identifier => "<identifier>",
             .number_literal => "<number>",
-            .kw_void => "void",
-            .kw_i8 => "i8",
-            .kw_i16 => "i16",
-            .kw_i32 => "i32",
-            .kw_i64 => "i64",
-            .kw_u8 => "u8",
-            .kw_u16 => "u16",
-            .kw_u32 => "u32",
-            .kw_u64 => "u64",
-            .kw_f32 => "f32",
-            .kw_f64 => "f64",
             .kw_fn,
             .kw_let,
             .kw_mut,
@@ -203,6 +226,7 @@ pub const Parser = struct {
             .kw_impl,
             .kw_or,
             => "<keyword>",
+            .eof => "<eof>",
             else => @tagName(kind),
         };
     }
@@ -237,7 +261,7 @@ pub const Parser = struct {
                 continue;
             };
             try nodes.append(self.allocator, top);
-            self.root_node.setEstimatedTotalItems(@max(self.tokens.len / 25, nodes.items.len));
+            self.prev.setEstimatedTotalItems(@max(self.tokens.len / 28, nodes.items.len));
         }
 
         if (try self.logger.dump(self.allocator, self.writer)) {
@@ -251,54 +275,53 @@ pub const Parser = struct {
         };
     }
 
-    fn parseBlock(self: *Parser, previous: *const std.Progress.Node) Err![]*Node {
+    fn parseBlock(self: *Parser) Err![]*Node {
         var body = try ArrayList(*Node).initCapacity(self.allocator, 24);
 
         while (!self.isAtEnd()) {
             if (self.peek().kind == .close_body) {
                 break;
             }
-            previous.increaseEstimatedTotalItems(1);
-            try body.append(self.allocator, try self.parseStmt(previous));
+            try body.append(self.allocator, try self.parseStmt());
         }
         return body.toOwnedSlice(self.allocator);
     }
 
-    fn parseTop(self: *Parser) anyerror!*Node {
-        const msg = try self.allocator.print("Top-level statement (token {})", .{self.current});
-        const top_node = self.root_node.start(msg, 1);
+    fn parseTop(self: *Parser) Err!*Node {
+        const msg = try self.allocator.print("Token {}", .{self.current});
+        const top_node = self.prev.start(msg, 1);
         defer top_node.end();
+
+        const old_prev = self.prev;
+        self.prev = top_node;
+        defer self.prev = old_prev;
 
         switch (self.peek().kind) {
             .kw_import => {
-                const node = try self.parseImport(&top_node);
+                const node = try self.parseImport();
                 _ = try self.expectMsg(.semicolon, "expected ';' after statement");
                 return node;
             },
             .kw_struct => {
-                const node = try self.parseStruct(&top_node);
+                const node = try self.parseStruct();
                 _ = try self.expectMsg(.semicolon, "expected ';' after statement");
                 return node;
             },
             .kw_pub => return try self.parsePub(),
             .kw_let => {
-                const node = try self.parseLet(&top_node);
+                const node = try self.parseLet();
                 _ = try self.expectMsg(.semicolon, "expected ';' after statement");
                 return node;
             },
-            .kw_fn => return try self.parseFn(&top_node),
+            .kw_fn => return try self.parseFn(),
             else => {
-                const found_top = self.peek();
                 try self.logger.add(.{
                     .kind = .{ .ParseError = .ExpectedTopLevelStatement },
-                    .start = found_top.start,
+                    .start = self.tokens[self.current].start,
                     .end = self.next().end,
                     .message = try self.allocator.print(
                         "expected a top-level statement ('fn', 'let', 'struct' or 'pub'), found '{s}'",
-                        .{
-                            describeKind(found_top.kind),
-                            //self.file_table.spanStr(found_top.file, found_top.start, found_top.end),
-                        },
+                        .{describeKind(self.tokens[self.current].kind)},
                     ),
                 });
                 return error.ParseError;
@@ -306,42 +329,49 @@ pub const Parser = struct {
         }
     }
 
-    fn parseStmt(self: *Parser, previous: *const std.Progress.Node) Err!*Node {
-        var parent_node = previous.start("Statement", 1);
-        defer parent_node.end();
+    fn parseStmt(self: *Parser) Err!*Node {
         switch (self.peek().kind) {
             .kw_ret => {
-                const stmt = try self.parseRet(&parent_node);
+                const stmt = try self.parseRet();
                 _ = try self.expectMsg(.semicolon, "expected ';' after statement");
                 return stmt;
             },
             .kw_let => {
-                const stmt = try self.parseLet(&parent_node);
+                const stmt = try self.parseLet();
                 _ = try self.expectMsg(.semicolon, "expected ';' after statement");
                 return stmt;
             },
-            .kw_if => return try self.parseIf(&parent_node),
-            .kw_for => return try self.parseFor(&parent_node),
+            .kw_if => return try self.parseIf(),
+            .kw_for => return try self.parseFor(),
             .open_body => {
-                const start = try self.expect(.open_body);
-                const body = try self.parseBlock(&parent_node);
+                _ = self.advance();
+
+                const start = self.current;
+                const body = try self.parseBlock();
+                _ = try self.expectExtra(.close_body, .{
+                    .msg = "expected '}' to close block",
+                    .note = .{
+                        .start = self.tokens[start].start,
+                        .end = self.tokens[start].end,
+                        .message = "opened here",
+                    },
+                });
 
                 const node = try self.allocator.create(Node);
                 node.* = Node{
+                    .start = self.tokens[start].start,
+                    .end = self.peek().end,
                     .data = .{
                         .block = .{
                             .body = body,
                         },
                     },
                     .tag = .block,
-                    .start = start.start,
-                    .end = self.peek().end,
                 };
-                _ = try self.expect(.close_body);
                 return node;
             },
             else => {
-                const expr = try self.parseExpr(0, &parent_node);
+                const expr = try self.parseExpr(0);
                 _ = try self.expectMsg(.semicolon, "expected ';' after statement");
                 return expr;
             },
@@ -383,18 +413,17 @@ pub const Parser = struct {
             .open_bracket,
             .open_body,
             => 8,
+            .colon_colon,
+            => 9,
             .increment,
             .decrement,
             .bit_not,
-            => 9,
+            => 10,
             else => 0,
         };
     }
 
-    fn parseExpr(self: *Parser, min: u8, previous: *const std.Progress.Node) !*Node {
-        var parent_node = previous.start("Expression", 0);
-        defer parent_node.end();
-
+    fn parseExpr(self: *Parser, min: u8) !*Node {
         const lhs_i = self.current;
         const lhs_t = self.advance();
 
@@ -445,7 +474,7 @@ pub const Parser = struct {
 
                 var args = try ArrayList(*Node).initCapacity(self.allocator, 2);
                 while (!self.matches(.close_paren)) {
-                    try args.append(self.allocator, try self.parseExpr(0, &parent_node));
+                    try args.append(self.allocator, try self.parseExpr(0));
                     if (self.matches(.comma)) {
                         _ = self.advance();
                     } else {
@@ -467,14 +496,25 @@ pub const Parser = struct {
                 };
             },
             .open_paren => {
-                const expr = try self.parseExpr(0, &parent_node);
-                _ = try self.expectMsg(.close_paren, "expected ')' to close '('");
+                const start = self.current;
+                const expr = try self.parseExpr(0);
+                _ = try self.expectExtra(
+                    .close_paren,
+                    .{
+                        .msg = "expected ')' to close '('",
+                        .note = .{
+                            .start = self.tokens[start].start,
+                            .end = self.tokens[start].end,
+                            .message = "opened here",
+                        },
+                    },
+                );
                 break :blk expr.*;
             },
             .not,
             .sub,
             => {
-                const expr = try self.parseExpr(0, &parent_node);
+                const expr = try self.parseExpr(0);
                 const tag: Tag = switch (lhs_t.kind) {
                     .not => .unary_op_not,
                     .sub => .unary_op_neg,
@@ -513,22 +553,22 @@ pub const Parser = struct {
             switch (nextt.kind) {
                 .kw_as => {
                     _ = self.advance();
-                    const ty = try self.parseType(&parent_node);
+                    const ty = try self.parseType();
                     const old = lhs;
                     lhs = try self.allocator.create(Node);
                     lhs.* = Node{
                         .start = old.start,
                         .end = self.peek().end,
-                        .ty = ty,
                         .tag = .cast,
                         .data = .{
                             .cast = .{
                                 .expr = old,
+                                .ty = ty,
                             },
                         },
                     };
                 },
-                .dot => {
+                .dot, .colon_colon => {
                     _ = self.advance();
                     const target = try self.expect(.identifier);
 
@@ -541,27 +581,36 @@ pub const Parser = struct {
                                 .name = self.current - 1,
                             },
                         },
-                        .tag = .property_access,
+                        .tag = if (nextt.kind == .dot) .property_access else .const_access,
                         .start = old.start,
                         .end = target.end,
                     };
                 },
                 .open_paren => {
+                    const start = self.current;
                     _ = self.advance();
 
-                    var args_node = parent_node.start("Arguments", 0);
-                    var args = try ArrayList(*Node).initCapacity(self.allocator, 4);
+                    var args = try ArrayList(*Node).initCapacity(self.allocator, 6);
                     while (!self.matches(.close_paren)) {
-                        args_node.increaseEstimatedTotalItems(1);
-                        try args.append(self.allocator, try self.parseExpr(0, &args_node));
+                        try args.append(self.allocator, try self.parseExpr(0));
                         if (self.matches(.comma)) {
                             _ = try self.expect(.comma);
                         } else {
                             break;
                         }
                     }
-                    const end = try self.expectMsg(.close_paren, "expected ')' to close function call");
-                    args_node.end();
+                    const end = self.current;
+                    _ = try self.expectExtra(
+                        .close_paren,
+                        .{
+                            .msg = "expected ')' to close function call",
+                            .note = .{
+                                .start = self.tokens[start].start,
+                                .end = self.tokens[start].end,
+                                .message = "opened here",
+                            },
+                        },
+                    );
                     const old = lhs;
 
                     lhs = try self.allocator.create(Node);
@@ -574,23 +623,27 @@ pub const Parser = struct {
                         },
                         .tag = .call,
                         .start = old.start,
-                        .end = end.end,
+                        .end = self.tokens[end].end,
                     };
                 },
                 .open_body => {
+                    // fix for if expr {} being parsed as struct initialization
                     if (self.next().kind != .dot and self.next().kind != .close_body)
                         break;
 
-                    const start = self.advance();
+                    const start = self.current;
+                    _ = self.advance();
+
                     var fields = try ArrayList(*Node).initCapacity(self.allocator, 5);
                     while (!self.isAtEnd() and !self.matches(.close_body)) {
                         const sstart = self.current;
-                        _ = try self.expect(.dot);
+                        _ = try self.expectMsg(.dot, "expected '.' before field name");
+
                         const name = self.current;
                         _ = try self.expectMsg(.identifier, "expected field name");
 
                         _ = try self.expect(.assign);
-                        const v = try self.parseExpr(0, &parent_node);
+                        const v = try self.parseExpr(0);
 
                         const n = try self.allocator.create(Node);
                         n.* = .{
@@ -612,7 +665,7 @@ pub const Parser = struct {
                             break;
                         }
                     }
-                    _ = try self.expect(.close_body);
+                    _ = try self.expectMsg(.close_body, "expected '}' to close struct initialization");
 
                     const node = try self.allocator.create(Node);
                     node.* = .{
@@ -623,7 +676,7 @@ pub const Parser = struct {
                             },
                         },
                         .tag = .struct_init,
-                        .start = start.start,
+                        .start = self.tokens[start].start,
                         .end = self.peek().end,
                     };
                 },
@@ -642,7 +695,7 @@ pub const Parser = struct {
                         .div_assign => .assign_div,
                         else => unreachable,
                     };
-                    const val = try self.parseExpr(importance, &parent_node);
+                    const val = try self.parseExpr(importance);
 
                     const old = lhs;
                     lhs = try self.allocator.create(Node);
@@ -658,9 +711,7 @@ pub const Parser = struct {
                         .end = val.end,
                     };
                 },
-                .increment,
-                .decrement,
-                => {
+                .increment, .decrement => {
                     const op = self.advance();
                     const tag: Tag = switch (op.kind) {
                         .increment => .unary_op_incr,
@@ -681,11 +732,10 @@ pub const Parser = struct {
                         .end = op.end,
                     };
                 },
-                .open_bracket,
-                => {
+                .open_bracket => {
                     _ = try self.expect(.open_bracket);
 
-                    const val = try self.parseExpr(0, &parent_node);
+                    const val = try self.parseExpr(0);
                     _ = try self.expectMsg(.close_bracket, "expected ']' to close '['");
 
                     const old = lhs;
@@ -724,7 +774,7 @@ pub const Parser = struct {
                         else => unreachable,
                     };
 
-                    const rhs = try self.parseExpr(importance, &parent_node);
+                    const rhs = try self.parseExpr(importance);
 
                     const old = lhs;
                     lhs = try self.allocator.create(Node);
@@ -751,7 +801,7 @@ pub const Parser = struct {
         slice,
     };
 
-    fn parseType(self: *Parser, previous: *const std.Progress.Node) Err!Type.Handle {
+    fn parseType(self: *Parser) Err!*AstType {
         var mods = try ArrayList(ModTag).initCapacity(self.allocator, 3);
         defer mods.deinit(self.allocator);
 
@@ -768,63 +818,69 @@ pub const Parser = struct {
                     try mods.append(self.allocator, .slice);
                     continue;
                 }
-                size = try self.parseExpr(0, previous);
+                size = try self.parseExpr(0);
 
                 _ = try self.expectMsg(.close_bracket, "expected ']' to close '['");
 
-                try mods.append(self.allocator, .{
-                    .array = size.?,
-                });
+                try mods.append(self.allocator, if (size) |s| .{
+                    .array = s,
+                } else .slice);
             } else break;
         }
 
-        const base_t = self.advance();
-        var ty: Type.Handle = blk: switch (base_t.kind) {
-            .kw_i8 => .i8,
-            .kw_i16 => .i16,
-            .kw_i32 => .i32,
-            .kw_i64 => .i64,
-            .kw_u8 => .u8,
-            .kw_u16 => .u16,
-            .kw_u32 => .u32,
-            .kw_u64 => .u64,
-            .kw_void => .void,
-            .kw_bool => .bool,
+        const base_t = self.current;
+        var ty: *AstType = blk: switch (self.peek().kind) {
             .arrow => {
-                const return_ty = try self.parseType(previous);
+                _ = self.advance();
 
-                var params = try ArrayList(Type.Handle).initCapacity(self.allocator, 5);
+                const return_ty = try self.parseType();
+
+                var params = try ArrayList(*AstType).initCapacity(self.allocator, 5);
                 if (self.matches(.open_paren)) {
-                    _ = try self.expect(.open_paren);
+                    const start = self.current;
+                    _ = self.advance();
                     while (!self.matches(.close_paren)) {
-                        const h = try self.parseType(previous);
+                        const h = try self.parseType();
                         try params.append(self.allocator, h);
                     }
-                    _ = try self.expectMsg(.close_paren, "expected ')' to close '('");
+                    _ = try self.expectExtra(.close_paren, .{
+                        .msg = "expected ')' to close '('",
+                        .note = .{
+                            .start = self.tokens[start].start,
+                            .end = self.tokens[start].end,
+                            .message = "opened here",
+                        },
+                    });
                 }
 
-                break :blk try self.file_table.getOrAddType(.{
-                    .@"fn" = .{
-                        .return_type = return_ty,
-                        .params = try params.toOwnedSlice(self.allocator),
+                const ty = try self.allocator.create(AstType);
+                ty.* = .{
+                    .data = .{
+                        .@"fn" = .{
+                            .return_type = return_ty,
+                            .params = try params.toOwnedSlice(self.allocator),
+                        },
                     },
-                });
+                    .tag = .@"fn",
+                };
+
+                break :blk ty;
             },
             .identifier => {
-                const pstart = self.current - 1;
+                var path = try ArrayList(Token.Handle).initCapacity(self.allocator, 3);
+                var generics =
+                    try ArrayList(*const AstType).initCapacity(self.allocator, 6);
 
-                while (self.matches(.dot)) {
-                    _ = try self.expect(.dot);
-                    _ = try self.expect(.identifier);
-                }
-                const pend = self.current;
+                try path.append(self.allocator, self.current);
+                _ = self.advance();
 
+                // TODO: duplicated code!
                 if (self.matches(.lt)) {
+                    const start = self.current;
                     _ = self.advance();
-                    var generics = try ArrayList(Type.Handle).initCapacity(self.allocator, 2);
 
-                    while (!self.matches(.gt) and !self.isAtEnd()) {
-                        const h = try self.parseType(previous);
+                    while (!self.isAtEnd() and !self.matches(.gt)) {
+                        const h = try self.parseType();
                         try generics.append(self.allocator, h);
                         if (self.matches(.comma)) {
                             _ = self.advance();
@@ -832,32 +888,78 @@ pub const Parser = struct {
                             break;
                         }
                     }
-                    _ = try self.expectMsg(.gt, "expected '>' to close '<'");
+                    _ = try self.expectExtra(.gt, .{
+                        .msg = "expected '>' to close '<'",
+                        .note = .{
+                            .start = self.tokens[start].start,
+                            .end = self.tokens[start].end,
+                            .message = "opened here",
+                        },
+                    });
 
-                    break :blk try self.file_table.getOrAddType(.{
-                        .named = .{
-                            .path = .{
-                                .start = pstart,
-                                .end = pend,
+                    const ty = try self.allocator.create(AstType);
+                    ty.* = .{
+                        .data = .{
+                            .named = .{
+                                .path = try path.toOwnedSlice(self.allocator),
+                                .generics = try generics.toOwnedSlice(self.allocator),
                             },
+                        },
+                        .tag = .named,
+                    };
+
+                    break :blk ty;
+                }
+
+                while (self.matches(.colon_colon)) {
+                    _ = try self.expect(.colon_colon);
+                    const name = self.current;
+                    _ = try self.expect(.identifier);
+
+                    try path.append(self.allocator, name);
+                    if (self.matches(.lt)) {
+                        const start = self.current;
+                        _ = self.advance();
+
+                        while (!self.isAtEnd() and !self.matches(.gt)) {
+                            const h = try self.parseType();
+                            try generics.append(self.allocator, h);
+                            if (self.matches(.comma)) {
+                                _ = self.advance();
+                            } else {
+                                break;
+                            }
+                        }
+                        _ = try self.expectExtra(.gt, .{
+                            .msg = "expected '>' to close '<'",
+                            .note = .{
+                                .start = self.tokens[start].start,
+                                .end = self.tokens[start].end,
+                                .message = "opened here",
+                            },
+                        });
+
+                        break;
+                    }
+                }
+
+                const ty = try self.allocator.create(AstType);
+                ty.* = .{
+                    .data = .{
+                        .named = .{
+                            .path = try path.toOwnedSlice(self.allocator),
                             .generics = try generics.toOwnedSlice(self.allocator),
                         },
-                    });
-                } else {
-                    break :blk try self.file_table.getOrAddType(.{
-                        .named = .{
-                            .path = .{
-                                .start = pstart,
-                                .end = pend,
-                            },
-                        },
-                    });
-                }
+                    },
+                    .tag = .named,
+                };
+
+                break :blk ty;
             },
             else => {
                 try self.logger.add(.{
-                    .start = base_t.start,
-                    .end = base_t.end,
+                    .start = self.tokens[base_t].start,
+                    .end = self.tokens[base_t].end,
                     .kind = .{ .ParseError = .UnexpectedTypeToken },
                     .message = try self.allocator.print(
                         "expected type expression, found '{s}'",
@@ -871,26 +973,41 @@ pub const Parser = struct {
         for (mods.items) |mod| {
             switch (mod) {
                 .ptr => {
-                    ty = try self.file_table.getOrAddType(.{
-                        .ptr = .{
-                            .inner = ty,
+                    const old = ty;
+                    ty = try self.allocator.create(AstType);
+                    ty.* = .{
+                        .data = .{
+                            .ptr = .{
+                                .inner = old,
+                            },
                         },
-                    });
+                        .tag = .ptr,
+                    };
                 },
                 .array => {
-                    ty = try self.file_table.getOrAddType(.{
-                        .array = .{
-                            .inner = ty,
-                            .length = mod.array,
+                    const old = ty;
+                    ty = try self.allocator.create(AstType);
+                    ty.* = .{
+                        .data = .{
+                            .array = .{
+                                .inner = old,
+                                .length = mod.array,
+                            },
                         },
-                    });
+                        .tag = .array,
+                    };
                 },
                 .slice => {
-                    ty = try self.file_table.getOrAddType(.{
-                        .slice = .{
-                            .inner = ty,
+                    const old = ty;
+                    ty = try self.allocator.create(AstType);
+                    ty.* = .{
+                        .data = .{
+                            .slice = .{
+                                .inner = old,
+                            },
                         },
-                    });
+                        .tag = .slice,
+                    };
                 },
             }
         }
@@ -898,25 +1015,37 @@ pub const Parser = struct {
         return ty;
     }
 
-    fn parseFn(self: *Parser, previous: *const std.Progress.Node) !*Node {
-        var pn = previous.start("Fn", 3);
+    fn parseFn(self: *Parser) !*Node {
+        var pn = self.prev.start("Fn", 3);
         defer pn.end();
+
+        const old_prev = self.prev;
+        self.prev = pn;
+        defer self.prev = old_prev;
 
         const start = (try self.expect(.kw_fn)).start;
 
         const namei = self.current;
-        _ = try self.expect(.identifier);
+        _ = try self.expectMsg(.identifier, "expected function name");
 
-        var generics = try ArrayList(Type.Handle).initCapacity(self.allocator, 2);
+        var generics = try ArrayList(*AstType).initCapacity(self.allocator, 3);
         if (self.matches(.lt)) {
+            const hstart = self.current;
             _ = self.advance();
             while (!self.isAtEnd() and !self.matches(.gt)) {
-                const h = try self.parseType(&pn);
+                const h = try self.parseType();
                 try generics.append(self.allocator, h);
             }
-            _ = try self.expectMsg(.gt, "expected '>' to close '<'");
+            _ = try self.expectExtra(.gt, .{
+                .msg = "expected '>' to close generics",
+                .note = .{
+                    .start = self.tokens[hstart].start,
+                    .end = self.tokens[hstart].end,
+                    .message = "opened here",
+                },
+            });
         }
-        _ = try self.expect(.open_paren);
+        _ = try self.expectMsg(.open_paren, "expexcted '(' to open function parameters");
 
         var params = try ArrayList(*Node).initCapacity(self.allocator, 4);
 
@@ -925,34 +1054,47 @@ pub const Parser = struct {
             _ = try self.expectMsg(.identifier, "expected parameter name");
             _ = try self.expectMsg(.colon, "expected ':' before parameter type");
 
-            const pty = try self.parseType(&pn);
+            const pty = try self.parseType();
 
             const node = try self.allocator.create(Node);
             node.* = Node{
                 .start = self.tokens[pname].start,
                 .end = self.peek().end,
-                .ty = pty,
                 .tag = .param,
                 .data = .{
                     .param = .{
                         .name = pname,
+                        .ty = pty,
                     },
                 },
             };
             try params.append(self.allocator, node);
         }
-        _ = try self.expect(.close_paren);
+        _ = try self.expectMsg(.close_paren, "expected ')' to close function parameters");
+        const retty = try self.parseType();
 
-        const retty = try self.parseType(&pn);
+        const body_start = self.current;
+        _ = try self.expectMsg(.open_body, "expected '{' to open function body");
 
-        _ = try self.expect(.open_body);
-        const body = try self.parseBlock(previous);
-        const end = try self.expect(.close_body);
+        const body = try self.parseBlock();
+        const end = self.current;
+        _ = try self.expectExtra(
+            .close_body,
+            .{
+                .msg = "expected '}' to close function body",
+                .note = .{
+                    .start = self.tokens[body_start].start,
+                    .end = self.tokens[body_start].end,
+                    .message = "opened here",
+                },
+            },
+        );
 
         const node = try self.allocator.create(Node);
         const fn_stmt = try self.allocator.create(FnStmt);
         fn_stmt.* = .{
             .name = namei,
+            .return_type = retty,
             .body = body,
             .params = try params.toOwnedSlice(self.allocator),
             .generics = try generics.toOwnedSlice(self.allocator),
@@ -960,8 +1102,7 @@ pub const Parser = struct {
 
         node.* = Node{
             .start = start,
-            .end = end.end,
-            .ty = retty,
+            .end = self.tokens[end].end,
             .tag = .fn_stmt,
             .data = .{
                 .fn_stmt = fn_stmt,
@@ -970,50 +1111,50 @@ pub const Parser = struct {
         return node;
     }
 
-    fn parseLet(self: *Parser, previous: *const std.Progress.Node) !*Node {
+    fn parseLet(self: *Parser) !*Node {
         const start = try self.expect(.kw_let);
 
-        var mut = false;
+        var tag = Tag.let_stmt;
         if (self.matches(.kw_mut)) {
             _ = self.advance();
-            mut = true;
+            tag = .let_mut_stmt;
         }
 
         const name = self.current;
         _ = try self.expectMsg(.identifier, "expected variable name");
 
-        var ty: ?Type.Handle = null;
+        var ty: ?*AstType = null;
         if (self.matches(.colon)) {
             _ = self.advance();
-            ty = try self.parseType(previous);
+            ty = try self.parseType();
         }
 
         _ = try self.expect(.assign);
-        const val = try self.parseExpr(0, previous);
+        const val = try self.parseExpr(0);
 
         const node = try self.allocator.create(Node);
         node.* = Node{
             .start = start.start,
             .end = self.peek().end,
-            .ty = ty,
-            .tag = if (mut) .let_mut_stmt else .let_stmt,
+            .tag = tag,
             .data = .{
                 .let_stmt = .{
                     .name = name,
                     .val = val,
+                    .ty = ty,
                 },
             },
         };
         return node;
     }
 
-    fn parseRet(self: *Parser, previous: *const std.Progress.Node) !*Node {
+    fn parseRet(self: *Parser) !*Node {
         const start = self.current;
         _ = try self.expect(.kw_ret);
 
         var val: ?*Node = undefined;
         if (!self.matches(.semicolon)) {
-            val = try self.parseExpr(0, previous);
+            val = try self.parseExpr(0);
         } else {
             val = null;
         }
@@ -1032,18 +1173,18 @@ pub const Parser = struct {
         return node;
     }
 
-    fn parseIf(self: *Parser, previous: *const std.Progress.Node) (error{ParseError} || Allocator.Error)!*Node {
+    fn parseIf(self: *Parser) !*Node {
         const start = self.current;
         _ = try self.expect(.kw_if);
 
-        const expr = try self.parseExpr(0, previous);
+        const expr = try self.parseExpr(0);
 
         var body: *Node = undefined;
         if (self.matches(.open_body)) {
             const sstart = self.current;
             _ = self.advance();
 
-            const block = try self.parseBlock(previous);
+            const block = try self.parseBlock();
             _ = try self.expect(.close_body);
 
             body = try self.allocator.create(Node);
@@ -1058,34 +1199,14 @@ pub const Parser = struct {
                 .end = self.peek().end,
             };
         } else {
-            _ = try self.expectMsg(.colon, "expected ':' or '{' to begin if statement");
-            body = try self.parseStmt(previous);
+            _ = try self.expectMsg(.colon, "expected ':' or '{' to open if body");
+            body = try self.parseStmt();
         }
 
         var else_branch: ?*Node = null;
         if (self.matches(.kw_else)) {
             _ = self.advance();
-
-            if (self.matches(.open_body)) {
-                const estart = self.advance();
-
-                const block = try self.parseBlock(previous);
-                else_branch = try self.allocator.create(Node);
-                else_branch.?.* = Node{
-                    .data = .{
-                        .block = .{
-                            .body = block,
-                        },
-                    },
-                    .tag = .block,
-                    .start = estart.start,
-                    .end = self.peek().end,
-                };
-
-                _ = try self.expect(.close_body);
-            } else {
-                else_branch = try self.parseStmt(previous);
-            }
+            else_branch = try self.parseStmt();
         }
 
         const node = try self.allocator.create(Node);
@@ -1104,7 +1225,7 @@ pub const Parser = struct {
         return node;
     }
 
-    fn parseFor(self: *Parser, previous: *const std.Progress.Node) !*Node {
+    fn parseFor(self: *Parser) !*Node {
         const start = self.current;
         _ = try self.expect(.kw_for);
 
@@ -1124,7 +1245,7 @@ pub const Parser = struct {
                 body.* = .{
                     .data = .{
                         .block = .{
-                            .body = try self.parseBlock(previous),
+                            .body = try self.parseBlock(),
                         },
                     },
                     .tag = .block,
@@ -1134,7 +1255,7 @@ pub const Parser = struct {
                 _ = try self.expect(.close_body);
             } else {
                 _ = try self.expectMsg(.colon, "expected ':' or '{' to begin for statement");
-                body = try self.parseStmt(previous);
+                body = try self.parseStmt();
             }
             node.* = Node{
                 .data = .{
@@ -1153,7 +1274,7 @@ pub const Parser = struct {
         }
         // special case for an expression (while)
         if (!self.matches(.kw_let) and !self.matches(.semicolon)) {
-            cond = try self.parseExpr(0, previous);
+            cond = try self.parseExpr(0);
 
             var body: *Node = undefined;
             if (self.matches(.open_body)) {
@@ -1164,7 +1285,7 @@ pub const Parser = struct {
                 body.* = Node{
                     .data = .{
                         .block = .{
-                            .body = try self.parseBlock(previous),
+                            .body = try self.parseBlock(),
                         },
                     },
                     .tag = .block,
@@ -1173,7 +1294,7 @@ pub const Parser = struct {
                 };
             } else {
                 _ = try self.expect(.colon);
-                body = try self.parseStmt(previous);
+                body = try self.parseStmt();
             }
 
             node.* = Node{
@@ -1193,21 +1314,21 @@ pub const Parser = struct {
         }
 
         if (self.matches(.kw_let)) {
-            vari = try self.parseLet(previous);
+            vari = try self.parseLet();
         }
         _ = try self.expect(.semicolon);
 
         if (self.matches(.semicolon)) {
             cond = null;
         } else {
-            cond = try self.parseExpr(0, previous);
+            cond = try self.parseExpr(0);
         }
         _ = try self.expect(.semicolon);
 
         if (self.matches(.colon) or self.matches(.open_body)) {
             incr = null;
         } else {
-            incr = try self.parseExpr(0, previous);
+            incr = try self.parseExpr(0);
         }
 
         var body: *Node = undefined;
@@ -1218,7 +1339,7 @@ pub const Parser = struct {
             body.* = .{
                 .data = .{
                     .block = .{
-                        .body = try self.parseBlock(previous),
+                        .body = try self.parseBlock(),
                     },
                 },
                 .tag = .block,
@@ -1228,7 +1349,7 @@ pub const Parser = struct {
             _ = try self.expect(.close_body);
         } else {
             _ = try self.expect(.colon);
-            body = try self.parseStmt(previous);
+            body = try self.parseStmt();
         }
         node.* = Node{
             .data = .{
@@ -1246,7 +1367,7 @@ pub const Parser = struct {
         return node;
     }
 
-    fn parseStruct(self: *Parser, previous: *const std.Progress.Node) !*Node {
+    fn parseStruct(self: *Parser) !*Node {
         const start = self.current;
         _ = try self.expect(.kw_struct);
 
@@ -1272,19 +1393,19 @@ pub const Parser = struct {
 
             _ = try self.expectMsg(.identifier, "expected field name");
             _ = try self.expectMsg(.colon, "expected ':' before field type");
-            const ftype = try self.parseType(previous);
+            const ftype = try self.parseType();
 
             const node = try self.allocator.create(Node);
             node.* = Node{
                 .start = self.tokens[fname].start,
                 .end = self.peek().end,
-                .ty = ftype,
                 .tag = .struct_field,
                 .data = .{
                     .struct_field = .{
                         .name = fname,
                         .@"pub" = @"pub",
                         .mut = mut,
+                        .ty = ftype,
                     },
                 },
             };
@@ -1342,143 +1463,65 @@ pub const Parser = struct {
         return node;
     }
 
-    pub fn parseImport(self: *Parser, prev: *const std.Progress.Node) !*Node {
-        var pnt = prev.start("Parsing import", 0);
-        defer pnt.end();
-
+    pub fn parseImport(self: *Parser) !*Node {
         const start = self.current;
         _ = try self.expect(.kw_import);
 
-        // allow multiple import { }
-        if (self.matches(.open_body)) {
-            var imports = try std.ArrayList(*Node).initCapacity(self.allocator, 3);
-            while (!self.isAtEnd() and !self.matches(.close_body)) {
-                const this_start = self.current;
-                var handle: FileHandle = undefined;
-                if (self.matches(.string_literal)) {
-                    const tkni = self.current;
-                    const tkn = self.advance();
-
-                    const rel_path = self.file_table.spanStr(
-                        self.file,
-                        tkn.start,
-                        tkn.end,
-                    );
-                    const abs_path = try std.fs.path.join(self.allocator, &.{
-                        self.file_table.getPath(self.file),
-                        rel_path,
-                    });
-
-                    handle = try self.loadFile(abs_path, tkni, &pnt);
-                } else {
-                    _ = try self.expectMsg(.lt, "expected '<(file)>' or '\"(file)\"'");
-                    const tkni = self.current;
-                    const tkn = try self.expectMsg(.identifier, "expected file name");
-                    _ = try self.expectMsg(.gt, "expected '>' to close '<'");
-
-                    const rel_path = self.file_table.spanStr(
-                        self.file,
-                        tkn.start,
-                        tkn.end,
-                    );
-                    const abs_path = try std.fs.path.join(self.allocator, &.{
-                        self.lib_dir,
-                        rel_path,
-                    });
-                    handle = try self.loadFile(abs_path, tkni, &pnt);
-                }
-                _ = try self.expectMsg(.kw_as, "mish requires explicit namespace naming");
-                const alias = self.current;
-                _ = try self.expectMsg(.identifier, "expected module alias");
-
-                const node = try self.allocator.create(Node);
-                node.* = Node{
-                    .start = self.tokens[this_start].start,
-                    .end = self.peek().end,
-                    .tag = .import,
-                    .data = .{
-                        .import_stmt = .{
-                            .file = handle,
-                            .alias = alias,
-                        },
-                    },
-                };
-                try imports.append(self.allocator, node);
-            }
-            const end = self.current;
-            _ = try self.expectMsg(.close_body, "expected '}' to close '{' of import");
-
-            const node = try self.allocator.create(Node);
-            node.* = Node{
-                .start = self.tokens[start].start,
-                .end = self.tokens[end].end,
-                .tag = .import_collection,
-                .data = .{
-                    .block = .{
-                        .body = try imports.toOwnedSlice(self.allocator),
-                    },
-                },
-            };
-            return node;
+        var is_lib = false;
+        if (self.matches(.not)) {
+            is_lib = true;
+            _ = self.advance();
         }
-        // single import
-        var handle: FileHandle = undefined;
-        if (self.matches(.string_literal)) {
-            const tkni = self.current;
-            const tkn = self.advance();
 
-            const rel_path = self.file_table.tokenStr(tkn, self.file);
-            const abs_path = try std.fs.path.join(self.allocator, &.{
-                std.fs.path.dirname(self.file_table.getPath(self.file)).?,
-                rel_path,
-            });
-            handle = try self.loadFile(abs_path, tkni, &pnt);
-        } else {
-            _ = try self.expectMsg(.lt, "expected '<(file)>' or '\"(file)\"'");
-            const tkni = self.current;
-            const tkn = try self.expectMsg(.identifier, "expected file name");
-            _ = try self.expectMsg(.gt, "expected '>' to close '<'");
+        const path = self.current;
+        _ = try self.expectMsg(.string_literal, "expected path of import");
 
-            const rel_path = self.file_table.tokenStr(tkn, self.file);
-            const abs_path = try std.fs.path.join(self.allocator, &.{
-                self.lib_dir,
-                rel_path,
-            });
-            handle = try self.loadFile(abs_path, tkni, &pnt);
+        var alias: ?Token.Handle = null;
+        if (self.matches(.kw_as)) {
+            _ = self.advance();
+            alias = self.current;
+            _ = try self.expectMsg(.identifier, "expected alias name after 'as'");
         }
-        _ = try self.expectMsg(.kw_as, "mish requires explicit namespace naming using 'as <name>'");
-        const alias = self.current;
-        _ = try self.expectMsg(.identifier, "expected module alias");
+
+        if (self.matches(.kw_use)) {
+            unreachable; // TODO: uses
+        }
+
+        const end = self.current;
+
+        const import = try self.allocator.create(ImportStmt);
+        import.* = ImportStmt{
+            .path = path,
+            .alias = alias,
+            .is_lib = is_lib,
+        };
 
         const node = try self.allocator.create(Node);
         node.* = Node{
             .start = self.tokens[start].start,
-            .end = self.peek().end,
+            .end = self.tokens[end].end,
             .tag = .import,
             .data = .{
-                .import_stmt = .{
-                    .file = handle,
-                    .alias = alias,
-                },
+                .import_stmt = import,
             },
         };
         return node;
     }
 
-    pub fn loadFile(self: *Parser, abs_path: []const u8, tkn: Token.Handle, prev: *const std.Progress.Node) !FileHandle {
+    pub fn loadFile(self: *Parser, abs_path: []const u8, tkn: Token.Handle) !FileHandle {
         if (self.file_table.fromPath(abs_path)) |handle| {
             return handle;
         }
 
-        const file = std.Io.Dir.openFileAbsolute(self.io, abs_path, .{}) catch |erro| {
+        const file = Io.Dir.openFileAbsolute(self.io, abs_path, .{}) catch |erro| {
             switch (erro) {
-                error.FileNotFound => try self.logger.add(Error{
+                error.FileNotFound => try self.logger.add(.{
                     .start = self.tokens[tkn].start,
                     .end = self.tokens[tkn].end,
                     .kind = .{ .ParseError = .ImportFileNotFound },
                     .message = "file not found",
                 }),
-                else => try self.logger.add(Error{
+                else => try self.logger.add(.{
                     .start = self.tokens[tkn].start,
                     .end = self.tokens[tkn].end,
                     .kind = .{ .ParseError = .ImportError },
@@ -1490,7 +1533,7 @@ pub const Parser = struct {
         defer file.close(self.io);
 
         const ext = std.fs.path.extension(abs_path);
-        if (!std.mem.eql(u8, ext, ".msh")) {
+        if (!mem.eql(u8, ext, ".msh")) {
             try self.logger.add(Error{
                 .start = self.tokens[tkn].start,
                 .end = self.tokens[tkn].end,
@@ -1507,7 +1550,7 @@ pub const Parser = struct {
         const handle = try self.file_table.addFile(.{ .path = abs_path, .source = source });
 
         var lexer = lex.Lexer.init(self.allocator, handle, self.file_table);
-        const tokens = try lexer.run(self.writer, prev.*);
+        const tokens = try lexer.run(self.writer, self.prev);
 
         var parser = init(
             self.allocator,
@@ -1517,7 +1560,7 @@ pub const Parser = struct {
             self.file_table,
             handle,
             self.lib_dir,
-            prev,
+            self.prev,
         );
         self.file_table.files.items(.ast)[handle] = try parser.run();
 
@@ -1526,7 +1569,7 @@ pub const Parser = struct {
             self.writer,
             self.file_table,
             handle,
-            prev,
+            self.prev,
         );
         try checker.run();
 

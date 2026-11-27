@@ -10,6 +10,8 @@ const Type = typet.Type;
 const Token = @import("../lex.zig").Token;
 const ErrorLogger = @import("../error.zig").ErrorLogger;
 
+const FileHandle = @import("../FileTable.zig").Handle;
+
 pub const Symbol = @This();
 
 pub const Scope = struct {
@@ -54,19 +56,22 @@ pub const Scope = struct {
 
 ty: Type.Handle,
 kind: Kind,
-data: Data = .{ .empty = 0 },
+data: Data = .empty,
 mut: bool = false,
+is_pub: bool = false,
 root: Token.Handle,
+file: FileHandle,
 
 pub const Kind = enum {
     variable,
     param,
     function,
     module,
+    type,
 };
 
 // just in case theres ever more
-pub const Data = union {
-    empty: u0,
-    module: *Ast,
+pub const Data = union(enum(u8)) {
+    empty: void,
+    module: FileHandle,
 };

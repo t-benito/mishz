@@ -8,6 +8,8 @@ const typet = @import("Sema/Type.zig");
 const Type = typet.Type;
 const TypePool = typet.TypePool;
 
+const Symbol = @import("Sema/Symbol.zig");
+
 pub const FileTable = @This();
 /// A handle (index) to a file, limit defined by `arr_len`
 pub const Handle = u32;
@@ -19,6 +21,29 @@ pub const File = struct {
     path: []const u8,
     source: []const u8,
     ast: ?Ast = null,
+    exports: ?ExportTable = null,
+};
+
+pub const ExportTable = struct {
+    exports: std.StringHashMap(Symbol),
+    file: Handle,
+
+    pub fn init(allocator: Allocator, file: Handle) ExportTable {
+        return ExportTable{
+            .exports = .init(allocator),
+            .file = file,
+        };
+    }
+
+    pub fn add(self: *ExportTable, name: []const u8, sym: Symbol) !void {
+        if (self.exports.contains(name))
+            return error.AlreadyDefined;
+        try self.exports.put(name, sym);
+    }
+
+    pub fn get(self: *ExportTable, name: []const u8) ?Symbol {
+        return self.exports.get(name);
+    }
 };
 
 files: std.MultiArrayList(File) = .empty,
@@ -40,6 +65,11 @@ pub fn init(gpa: Allocator, main_path: []const u8, main_source: []const u8) Allo
         .source = main_source,
     });
 
+    inline for (0..Type.Handle.Count) |h| {
+        try self.types.append(gpa, .{ .primitive = @fromBackingInt(h) });
+        try self.type_pool.put(.{ .primitive = @fromBackingInt(h) }, @fromBackingInt(h));
+    }
+
     self.len = 1;
     return self;
 }
@@ -56,7 +86,7 @@ pub fn getOrAddType(self: *FileTable, ty: Type) !Type.Handle {
         return old;
     }
     const BackingInt = @typeInfo(Type.Handle).@"enum".tag_type;
-    const handle: Type.Handle = @fromBackingInt(Type.Handle.Count + @as(BackingInt, @intCast(self.types.items.len)));
+    const handle: Type.Handle = @fromBackingInt(@as(BackingInt, @intCast(self.types.items.len)));
     try self.types.append(self.gpa, ty);
     try self.type_pool.put(ty, handle);
     return handle;

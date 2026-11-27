@@ -31,7 +31,7 @@ pub fn printAst(file_table: *const FileTable, nodes: []const *Node, indent: usiz
                 try writer.writeByte('\n');
                 try printAst(file_table, (&node.data.cast.expr)[0..1], child_indent, writer);
             },
-            .property_access => {
+            .property_access, .const_access => {
                 try printIndent(child_indent, writer);
                 try writer.print("name index: {}\n", .{node.data.property_access.name});
                 try printAst(file_table, (&node.data.property_access.target)[0..1], child_indent, writer);
@@ -83,8 +83,7 @@ pub fn printAst(file_table: *const FileTable, nodes: []const *Node, indent: usiz
                 try printAst(file_table, node.data.call.args, child_indent, writer);
             },
             .import => {
-                try printIndent(child_indent, writer);
-                try writer.print("file index: {}, alias index: {}\n", .{ node.data.import_stmt.file, node.data.import_stmt.alias });
+                // TODO
             },
             .block, .import_collection => {
                 try printAst(file_table, node.data.block.body, child_indent, writer);

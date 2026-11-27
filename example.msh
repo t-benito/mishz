@@ -1,4 +1,4 @@
-import "test.msh" as test;
+//import "test.msh" as test;
 
 fn main() void {
     /**/

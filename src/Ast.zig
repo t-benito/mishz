@@ -3,7 +3,7 @@ const std = @import("std");
 const FileTable = @import("FileTable.zig");
 const FileHandle = FileTable.Handle;
 const Token = @import("lex.zig").Token;
-const Type = @import("Sema/Type.zig").Type;
+const TypeHandle = @import("Sema/Type.zig").Type.Handle;
 
 pub const SourceHandle = u32;
 
@@ -15,6 +15,7 @@ pub const Tag = enum {
     identifier,
     builtin,
     property_access,
+    const_access,
     array_access,
     binary_op_add,
     binary_op_sub,
@@ -63,10 +64,26 @@ pub const Tag = enum {
 
 // external so Data is less bytes
 pub const FnStmt = struct {
+    return_type: *Type,
     name: Token.Handle,
     params: []*Node,
-    generics: []Type.Handle,
+    generics: []*Type,
     body: []*Node,
+};
+
+pub const ImportStmt = struct {
+    path: Token.Handle,
+    is_lib: bool,
+
+    alias: ?Token.Handle,
+    uses: []const Use = &.{},
+
+    file: ?FileHandle = null,
+
+    pub const Use = struct {
+        symbol: Token.Handle,
+        alias: ?Token.Handle,
+    };
 };
 
 pub const Data = union {
@@ -111,11 +128,13 @@ pub const Data = union {
     },
     let_stmt: struct {
         name: Token.Handle,
+        ty: ?*Type,
         val: *Node,
     },
     fn_stmt: *FnStmt,
     param: struct {
         name: Token.Handle,
+        ty: *Type,
     },
     ret_stmt: struct {
         val: ?*Node,
@@ -139,17 +158,16 @@ pub const Data = union {
         name: Token.Handle,
         @"pub": bool,
         mut: bool,
+        ty: *Type,
     },
     pub_stmt: struct {
         stmt: *Node,
     },
     cast: struct {
         expr: *Node,
+        ty: *Type,
     },
-    import_stmt: struct {
-        file: FileHandle,
-        alias: Token.Handle,
-    },
+    import_stmt: *ImportStmt,
 };
 
 pub const Node = struct {
@@ -157,15 +175,53 @@ pub const Node = struct {
     tag: Tag,
     start: SourceHandle,
     end: SourceHandle,
-    ty: ?Type.Handle = null,
+
+    /// the resolved type,
+    /// this gets filled in by sema on nodes that need it
+    ty: ?TypeHandle = null,
 
     /// Returns the type, if not existant panics
-    pub fn getTy(self: *const Node) Type.Handle {
+    pub fn getTy(self: *const Node) TypeHandle {
         return self.ty orelse std.debug.panic(
             "node (tag {s}), span {} - {} got unexpected null type",
             .{ @tagName(self.tag), self.start, self.end },
         );
     }
+};
+
+/// base ast type node, gets resolved at sema
+pub const Type = struct {
+    tag: Type.Tag,
+    data: Type.Data,
+
+    pub const Tag = enum {
+        named,
+        ptr,
+        slice,
+        array,
+        @"fn",
+    };
+
+    pub const Data = union {
+        named: struct {
+            path: []const Token.Handle,
+            generics: []const *const Type,
+        },
+        ptr: struct {
+            inner: *const Type,
+        },
+        slice: struct {
+            inner: *const Type,
+        },
+        array: struct {
+            inner: *const Type,
+            length: *Node,
+        },
+        @"fn": struct {
+            return_type: *const Type,
+            params: []const *const Type,
+        },
+    };
 };
 
 comptime {
@@ -176,10 +232,12 @@ comptime {
 }
 
 fn testSize(comptime T: type, size: comptime_int) void {
-    std.testing.expect(@sizeOf(T) == size) catch std.testing.failPrint(
+    if (@sizeOf(T) == size)
+        return;
+    @compileError(std.fmt.comptimePrint(
         "You messed with the sizes! expected size {} for type {s}, got {}",
         .{ size, @typeName(T), @sizeOf(T) },
-    );
+    ));
 }
 
 pub const Ast = @This();

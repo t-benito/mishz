@@ -71,13 +71,13 @@ pub const Type = union(enum) {
             file_table: *const FileTable,
             writer: *Writer,
         ) !void {
-            if (self.primitiveName()) |prim| {
-                try writer.writeAll(prim);
-                return;
-            }
-
             const ty = file_table.getType(self);
             switch (ty) {
+                .primitive => {
+                    if (self.primitiveName()) |prim| {
+                        try writer.writeAll(prim);
+                    }
+                },
                 .ptr => |p| {
                     try writer.writeByte('*');
                     try p.inner.writeName(file_table, writer);
@@ -91,7 +91,14 @@ pub const Type = union(enum) {
                     try a.inner.writeName(file_table, writer);
                 },
                 .@"struct" => |st| try writer.writeAll(st.name),
-                .named, .@"fn" => unreachable, // TODO
+                .@"fn" => {
+                    try writer.writeAll("->");
+                    try ty.@"fn".return_type.writeName(file_table, writer);
+                    try writer.writeByte('(');
+                    for (ty.@"fn".params) |param| {
+                        try param.writeName(file_table, writer);
+                    }
+                },
             }
         }
 
@@ -112,12 +119,12 @@ pub const Type = union(enum) {
         }
     };
 
+    primitive: Type.Handle,
     @"fn": FnType,
     ptr: PtrType,
     array: ArrayType,
     slice: SliceType,
     @"struct": StructType,
-    named: NamedType,
 };
 
 pub const FnType = struct {
@@ -150,14 +157,6 @@ pub const StructType = struct {
     fields: []Field,
 };
 
-pub const NamedType = struct {
-    path: struct {
-        start: Token.Handle,
-        end: Token.Handle,
-    },
-    generics: []const Type.Handle = &.{},
-};
-
 const TypeContext = struct {
     const Self = @This();
 
@@ -165,6 +164,7 @@ const TypeContext = struct {
         const tag = @backingInt(@as(Tag(Type), key));
 
         return switch (key) {
+            .primitive => Wyhash.hash(tag, mem.asBytes(&key.primitive)),
             .ptr => |p| Wyhash.hash(tag, mem.asBytes(&p.inner)),
             .slice => |s| Wyhash.hash(tag, mem.asBytes(&s.inner)),
             .array => |a| Wyhash.hash(tag, mem.asBytes(&a.inner)),
@@ -176,9 +176,7 @@ const TypeContext = struct {
 
                 return h.final();
             },
-            .@"struct",
-            .named,
-            => Wyhash.hash(tag, mem.asBytes(&key)),
+            .@"struct" => Wyhash.hash(tag, mem.asBytes(&key)),
         };
     }
 
@@ -186,13 +184,12 @@ const TypeContext = struct {
         if (@as(Tag(Type), a) != @as(Tag(Type), b))
             return false;
         return switch (a) {
+            .primitive => a.primitive == b.primitive,
             .ptr => |p| p.inner == b.ptr.inner,
             .slice => |s| s.inner == b.slice.inner,
             .array => |arr| arr.inner == b.array.inner and arr.length == b.array.length,
             .@"fn" => |f| f.return_type == b.@"fn".return_type and std.mem.eql(Type.Handle, f.params, b.@"fn".params),
-            .@"struct",
-            .named,
-            => false,
+            .@"struct" => false,
         };
     }
 };

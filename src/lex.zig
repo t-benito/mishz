@@ -17,6 +17,7 @@ pub const Token = struct {
         eof,
 
         dot,
+        colon_colon,
         comma,
         semicolon,
         colon,
@@ -55,18 +56,6 @@ pub const Token = struct {
         close_bracket,
         at,
 
-        kw_void,
-        kw_i8,
-        kw_i16,
-        kw_i32,
-        kw_i64,
-        kw_u8,
-        kw_u16,
-        kw_u32,
-        kw_u64,
-        kw_f32,
-        kw_f64,
-        kw_bool,
         kw_false,
         kw_true,
 
@@ -93,18 +82,6 @@ pub const Token = struct {
     };
 
     pub const Keywords = std.StaticStringMap(Token.Kind).initComptime(.{
-        .{ "void", .kw_void },
-        .{ "i8", .kw_i8 },
-        .{ "i16", .kw_i16 },
-        .{ "i32", .kw_i32 },
-        .{ "i64", .kw_i64 },
-        .{ "u8", .kw_u8 },
-        .{ "u16", .kw_u16 },
-        .{ "u32", .kw_u32 },
-        .{ "u64", .kw_u64 },
-        .{ "f32", .kw_f32 },
-        .{ "f64", .kw_f64 },
-        .{ "bool", .kw_bool },
         .{ "true", .kw_true },
         .{ "false", .kw_false },
 
@@ -444,6 +421,7 @@ pub const Lexer = struct {
     fn parseDouble(self: *Lexer) ?Token.Kind {
         const str = pack2(self.peek(), self.next());
         return switch (str) {
+            comptime pack2(':', ':') => .colon_colon,
             comptime pack2('-', '>') => .arrow,
             comptime pack2('-', '-') => .decrement,
             comptime pack2('+', '+') => .increment,
